@@ -10,7 +10,7 @@
 --   wmtk.g.*()                                current global object pointers
 --   wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
 --
--- Engine crash patches live in mods/patches.lua (wmtk.patches)
+-- Engine crash patches live in src/patches.lua (wmtk.patches)
 -- Toggle the overlay with ~ (tilde). The "wmtk Co-op" panel (drawn via
 -- wmtk.ui in wmtk.hooks.on_imgui) calls coop.enable(n)/coop.disable()
 -- Co-op API lives in the global `coop` table: coop.enable/disable/status/
@@ -154,7 +154,7 @@ function coop.teleport_from_to(p_to_tp, p_to_get)
 end
 
 -- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps
--- hexdump, poke_*) live in mods/dbg.lua as dbg.*
+-- hexdump, poke_*) live in src/dbg.lua as dbg.*
 
 function coop.status()
 	local w = current_world() or "?"

@@ -10,22 +10,18 @@ that registers the mixin C handlers used by `patches.lua`.
 
 ```
 CMakeLists.txt          builds coop.dll (external wmtk mod DLL)
-src/patches_mixin.cpp   mixin.inject_c C handlers (gmp_bind, rtc captures,
+src/                    coop.dll sources and Lua mods
+  patches_mixin.cpp     mixin.inject_c C handlers (gmp_bind, rtc captures,
                         cam_clear_unsetup, ...)
-mods/                   Lua mods deployed to the game's mods/ folder
   coop.lua              split-screen co-op state machine + ImGui panel
   patches.lua           engine crash/gameplay fixes via wmtk mixin API
   asm.lua               asm.build byte builder
   dbg.lua               debug/inspection helpers
   zzrtcprobe.lua        temporary RTC diagnostic probe
-wmtk.d.lua              LuaLS annotations for the wmtk mod API
+external/wmtk/          git submodule (wmtk core: public headers + generated
+                        wmtk.d.lua for LuaLS)
 cmake/                  MinGW / widberg LLVM toolchains
 ```
-
-The wmtk public headers (`include/wmtk/mod_api.h`, `mixin_api.h`,
-`helpers.h`) are fetched as a git dependency by CMake. By default the build
-uses the sibling `../wmtk` checkout when present; override
-`-DWMTK_GIT_REPOSITORY=<url>` and `-DWMTK_GIT_TAG=<ref>` for a pushed repo.
 
 ## Building (Linux MinGW cross-compile)
 
@@ -44,12 +40,15 @@ wmtk (clang-cl + lld-link).
 
 ## Deploying
 
-Copy `coop.dll` and `mods/*.lua` into the game's `mods/` folder next to
+Copy `coop.dll` and `src/*.lua` into the game's `mods/` folder next to
 `dinput8.dll`, or run:
 
 ```sh
 ./deploy.sh
 ```
+
+Set `WMTK_GAME_DIR` in the environment or in `.env` next to `deploy.sh`
+(see `.env.example`).
 
 wmtk core loads every `mods/*.dll` before loading `mods/*.lua`, so the C
 handlers registered by `coop.dll` are ready when `patches.lua` installs its

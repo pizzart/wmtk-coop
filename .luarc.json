@@ -4,5 +4,10 @@
       "duplicate-set-field",
       "duplicate-doc-field"
     ]
+  },
+  "workspace": {
+    "library": [
+      "external/wmtk"
+    ]
   }
 }

@@ -26,6 +26,7 @@ endif()
 project(wmtk-coop VERSION 0.1.0.0 LANGUAGES CXX)
 
 set(CMAKE_BUILD_TYPE RelWithDebInfo)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # Generate compile_commands.json for clangd
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "")
@@ -40,11 +41,11 @@ add_compile_definitions("_CRT_SECURE_NO_DEPRECATE" "_CRT_SECURE_NO_WARNINGS")
 set(CMAKE_CXX_STANDARD 23 CACHE INTERNAL "")
 set(CMAKE_CXX_STANDARD_REQUIRED ON CACHE INTERNAL "")
 
-# wmtk public headers as a git dependency. Point WMTK_GIT_REPOSITORY at the
-# wmtk repo (or WMTK_GIT_TAG at a commit) when building outside the local
-# sibling checkout. WMTK_HEADERS_DIR can point at an existing wmtk checkout
-# to skip the fetch.
+# wmtk headers + generated wmtk.d.lua come from the external/wmtk git
+# submodule when initialized. WMTK_HEADERS_DIR can point at another wmtk
+# checkout; otherwise fall back to FetchContent (sibling checkout or git URL).
 include(FetchContent)
+set(WMTK_SUBMODULE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/wmtk")
 set(WMTK_GIT_REPOSITORY "" CACHE STRING "Git repository containing wmtk headers")
 if(NOT WMTK_GIT_REPOSITORY)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/.git")
@@ -57,6 +58,8 @@ set(WMTK_GIT_TAG "master" CACHE STRING "wmtk git branch/tag/commit")
 set(WMTK_HEADERS_DIR "" CACHE PATH "Existing wmtk checkout for headers (skips FetchContent)")
 if(WMTK_HEADERS_DIR)
   set(WMTK_INCLUDE_DIR "${WMTK_HEADERS_DIR}/include")
+elseif(EXISTS "${WMTK_SUBMODULE_DIR}/include/wmtk/mod_api.h")
+  set(WMTK_INCLUDE_DIR "${WMTK_SUBMODULE_DIR}/include")
 else()
   FetchContent_Declare(wmtk_headers
     GIT_REPOSITORY "${WMTK_GIT_REPOSITORY}"

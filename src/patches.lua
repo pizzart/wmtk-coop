@@ -336,6 +336,7 @@ function M.copyblock()
 		len = 9,
 		expect = "\x8B\x44\x24\x04\x56\x57\x8D\x71\x04",
 		ret = "void",
+		conv = "thiscall",
 		stack_bytes = 4,
 		args = { dst = { t = "ptr", idx = 0 } },
 	}, function(ctx)
@@ -694,6 +695,7 @@ function M.p2panels()
 		len = 6,
 		expect = "\x8B\x44\x24\x04\xD9\xE8",
 		ret = "void",
+		conv = "thiscall",
 		stack_bytes = 4,
 		args = { saved = { t = "ptr", idx = 0 } },
 	}, function(ctx)
