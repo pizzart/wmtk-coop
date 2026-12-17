@@ -1,0 +1,9 @@
+/build/
+/build-*/
+*.dll
+*.a
+*.o
+*.obj
+.cache/
+compile_commands.json
+__pycache__/
