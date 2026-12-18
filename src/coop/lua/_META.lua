@@ -1,0 +1,3 @@
+return {
+	dlls = { "coop.dll" },
+}

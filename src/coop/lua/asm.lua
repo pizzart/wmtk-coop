@@ -15,8 +15,6 @@
 -- build()). Labels may be defined anywhere, including past the final jmp.
 -- build() asserts on unknown labels.
 
-_META = {}
-
 local A = asm
 
 local B = {}

@@ -1,7 +1,8 @@
 // patches_mixin.cpp - C handlers for mixin.inject_c calls in patches.lua
-// Built as the external wmtk-coop mod DLL (mods/coop.dll), loaded by wmtk
-// core before Lua mods. One handler rewrites GetMainPlayer's slot argument
-// by caller return address, replacing ~20 hand-built cave binds:
+// Built as the external wmtk-coop mod DLL (mods/coop/coop.dll), loaded by
+// wmtk core before the mod init.lua via _META.dlls. One handler rewrites
+// GetMainPlayer's slot argument by caller return address, replacing ~20
+// hand-built cave binds:
 //   p2panels binds      -> panel want/saved (slot42 activator)
 //   leveltransition     -> entering pawn index (edi=&handle at head)
 //   rtctransition binds -> RTC activator index while valid, else 0
@@ -40,6 +41,11 @@ constexpr uintptr_t kPreferredBase = 0x400000;
 // RTC state block offsets (state_block("rtc", 256), shared with patches.lua)
 constexpr int kRtcIdx = 0;
 constexpr int kRtcValid = 1;
+// Pending capture for the next RTC Start (captures during a running RTC arm
+// the following RTC without changing the active attribution)
+constexpr int kRtcPendIdx = 200;
+constexpr int kRtcPendValid = 201;
+constexpr int kRtcPendSite = 202;
 
 // Shared panel state block offsets (state_block("p2panel", 64))
 constexpr int kPanelWant = 0;
@@ -190,8 +196,6 @@ int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
     if (!read_u8(ctx->ecx + 0x70, fired) || fired != 0)
       return WMTK_ACT_PASS;
   }
-  if (blk[3] != 0 || blk[76] != 0) // locked / ending
-    return WMTK_ACT_PASS;
   const uint32_t handle_ptr = wmtk_ctx_arg(ctx, 0);
   log_warn("wmtk.rtcdbg: cap%d handle_ptr=0x%X ecx=0x%X", kind,
            static_cast<unsigned>(handle_ptr), static_cast<unsigned>(ctx->ecx));
@@ -208,10 +212,9 @@ int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
     return WMTK_ACT_PASS;
   log_warn("wmtk.rtcdbg: cap%d pawn=0x%X idx=%d", kind,
            static_cast<unsigned>(pawn), static_cast<int>(idx));
-  blk[0] = static_cast<uint8_t>(idx);
-  blk[1] = 1;
-  blk[4] = 1;
-  blk[5] = static_cast<uint8_t>(site_id);
+  blk[kRtcPendIdx] = static_cast<uint8_t>(idx);
+  blk[kRtcPendValid] = 1;
+  blk[kRtcPendSite] = static_cast<uint8_t>(site_id);
   blk[2] = static_cast<uint8_t>(blk[2] + 1);
   return WMTK_ACT_PASS;
 }
@@ -225,7 +228,6 @@ int rtc_capinside(WmtkHookCtx *ctx) { return rtc_capture_impl(ctx, 37, 4); }
 // via KillRTC/exec inside a deferred coroutine - entering the main Lua
 // stack from there corrupts the coroutine. State writes only, no Lua
 int rtc_start_latch(WmtkHookCtx *ctx) {
-  (void)ctx;
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
@@ -233,10 +235,28 @@ int rtc_start_latch(WmtkHookCtx *ctx) {
   blk[76] = 0;
   blk[7] = 0;
   blk[75] = 0;
-  if (blk[4] != 0)
-    blk[4] = 0;
-  else
-    blk[1] = 0;
+  uint32_t idx = 0;
+  if (blk[kRtcPendValid] != 0 && blk[kRtcPendIdx] <= 3) {
+    blk[kRtcIdx] = blk[kRtcPendIdx];
+    blk[kRtcValid] = 1;
+    blk[5] = blk[kRtcPendSite];
+    idx = blk[kRtcIdx];
+  } else {
+    blk[kRtcValid] = 0;
+  }
+  blk[4] = 0;
+  blk[kRtcPendIdx] = 0;
+  blk[kRtcPendValid] = 0;
+  blk[kRtcPendSite] = 0;
+  // stash RtcScripted_G pointer (agent+0x68 handle) for Lua on_frame; the
+  // viewport index (+0x20) is rewritten there after Start body initializes it
+  uint32_t handle = 0;
+  uint32_t scripted = 0;
+  void *lvl = global_object("level");
+  if (lvl != nullptr && g_resolve_handle != nullptr && ctx->ecx != 0 &&
+      read_u32(ctx->ecx + 0x68, handle) && handle != 0)
+    scripted = resolve_handle(lvl, &handle);
+  write_u32(reinterpret_cast<uintptr_t>(blk + 204), scripted);
   return WMTK_ACT_PASS;
 }
 
@@ -382,7 +402,7 @@ void register_handlers() {
 
 } // namespace
 
-extern "C" WMTK_MOD_EXPORT void wmtk_mod_register(const WmtkApi *api) {
+extern "C" WMTK_MOD_EXPORT void wmtk_dll_register(const WmtkApi *api) {
   if (api == nullptr || api->version != WMTK_MOD_ABI_VERSION ||
       api->size < sizeof(WmtkApi))
     return;

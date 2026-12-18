@@ -8,9 +8,7 @@
 -- Player slots are 0-based everywhere (slot 0 = first player)
 -- wmtk.debug_player (C++) is the underlying primitive used throughout
 
-_META = {}
-
-dbg = dbg or {}
+local dbg = {}
 
 -- Dump the state of the engine teleport path (for troubleshooting)
 --   dat_8d07ac   ActiveTeleport gate (must be 1 while vfunc_13 runs)
@@ -110,7 +108,6 @@ end
 function dbg.scan_pos(x, y, z, addrs, size)
 	local tol = 4.0
 	size = size or 0x8000
-	local ffi = require("ffi")
 	local out = {}
 	for _, base in ipairs(addrs) do
 		local s = wmtk.mem.read_bytes(base, size)
@@ -136,7 +133,6 @@ function dbg.scan_tree(x, y, z, roots, depth, size)
 	depth = depth or 2
 	size = size or 0x4000
 	local tol = 4.0
-	local ffi = require("ffi")
 	local out, seen, queue = {}, {}, {}
 	local budget = 400
 	for _, r in ipairs(roots) do
@@ -800,3 +796,5 @@ function dbg.hexdump(addr, n)
 	end
 	return table.concat(lines, "\n")
 end
+
+return dbg

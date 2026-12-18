@@ -1,12 +1,11 @@
 -- patches.lua - engine crash/gameplay fixes via the mixin library
--- (wmtk core src/mixin.cpp, handlers in src/patches_mixin.cpp -> mods/coop.dll). Tier 1 = boundary
+-- (wmtk core src/mixin.cpp, handlers in src/coop/cpp/patches_mixin.cpp -> mods/coop.dll). Tier 1 = boundary
 -- hooks (head/return, typed args), tier 2 = statement sites with named
 -- locals, tier 3 = semantic anchors (after_call), tier 4 = raw registers.
 -- Addresses are preferred-image VAs (0x400000 base); mixin.* resolves
 -- names via the registry in src/addr.h (data/name_map.*) and converts.
 
-wmtk.patches = {}
-local M = wmtk.patches
+local M = {}
 
 local log = wmtk.log.info
 local warn = wmtk.log.warn
@@ -71,7 +70,7 @@ end
 local function panel_active()
 	return pget(2) ~= 0
 end
-wmtk.patches.gwant_addr = panel_blk -- compat for probes
+M.gwant_addr = panel_blk -- compat for probes
 
 -- frame counter for the RTC latch poller (declared before rtctransition
 -- so the interp callback captures these upvalues)
@@ -519,7 +518,7 @@ end
 -- Fix: (a) head hook at slot42 (MissionVolumeAgent_G::RestartMission)
 -- stores the activator index to the panel block (want/saved/active);
 -- (b) one inject_c head hook on GetMainPlayer rewrites the slot arg by
--- caller return address (C++ gmp_bind, src/patches_mixin.cpp) - the
+-- caller return address (C++ gmp_bind, src/coop/cpp/patches_mixin.cpp) - the
 -- old per-site bind caves; (c) panel block cleared at MiniGame
 -- UnSetUpMission epilogue, NOT at ChangeState; (d) Simon/exit input
 -- index sites read the activator byte; (e) camera cell sites index
@@ -850,8 +849,10 @@ function M.rtctransition()
 	end
 	-- offsets: idx0 valid1 ctr2 locked3 armed4 site5 dump6 rewritten7
 	-- ending76 recdone75 handler counters 80..128 (zzrtcprobe reads raw)
+	-- 204..207: RtcScripted_G ptr stored by C Start latch (on_frame rewrites
+	-- its +0x20 viewport index to actidx while locked)
 	local ctrs = {}
-	wmtk.patches.rtc_counters = ctrs
+	M.rtc_counters = ctrs
 	local function bump(off)
 		if off == nil then
 			return
@@ -873,7 +874,7 @@ function M.rtctransition()
 
 	local vp = { t = "ptr", idx = 0 }
 	-- capture entries: C handlers (fire on the volume thread; Lua bridge
-	-- is main-thread-only, so capture logic lives in src/patches_mixin.cpp)
+	-- is main-thread-only, so capture logic lives in src/coop/cpp/patches_mixin.cpp)
 	mixin.inject_c(0x6cb2a0, { at = "head", ret = "void", len = 20,
 		expect = "\x81\xEC\x84\x00\x00\x00\xA1\x40\x6D\x8C\x00\x33\xC4\x89\x84\x24\x80\x00\x00\x00",
 		args = { handle_ptr = vp } }, "rtc_cap36")
@@ -950,10 +951,11 @@ function M.rtctransition()
 			ecx = { reg = "ecx", type = "i32" },
 		},
 	}, function(ctx)
-		ctx.eax = read_ptr(ctx.eax + 0x128)
-		if act_valid() then
-			ctx.ecx = actidx()
+		local slotarr = read_ptr(ctx.eax + 0x128)
+		if act_valid() and slotarr ~= 0 then
+			slotarr = slotarr + actidx() * 4
 		end
+		ctx.eax = slotarr
 	end)
 
 	-- camera cell sites: chosen cameras[slot] resolve (call consumed)
@@ -968,6 +970,12 @@ function M.rtctransition()
 		{ fn = "RtcScriptAgent_G::Start", off = 0xcf, expect = "\x8B\x80\x18\x01\x00\x00\x8B\x0D\x40\xE7\x92\x00\x50\xE8\xDF\xD9\xEE\xFF", len = 18 },
 		{ fn = "RtcScriptAgent_G::EndRTC", off = 0x271, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x81\xD6\xEE\xFF", len = 14 },
 		{ fn = "RtcScriptAgent_G::EndRTC", off = 0x4e3, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x0F\xD4\xEE\xFF", len = 14 },
+		-- GlobalTrackMessage camera cases 0x7b/0x7c/0x7d/0x7e/0x7f
+		{ fn = 0x6998d0, off = 0x6db, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xB7\xCA\xEE\xFF", len = 14 },
+		{ fn = 0x6998d0, off = 0x72d, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x65\xCA\xEE\xFF", len = 14 },
+		{ fn = 0x6998d0, off = 0x7ce, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xC4\xC9\xEE\xFF", len = 14 },
+		{ fn = 0x6998d0, off = 0x840, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x52\xC9\xEE\xFF", len = 14 },
+		{ fn = 0x6998d0, off = 0x8e8, expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xAA\xC8\xEE\xFF", len = 14 },
 	}) do
 		mixin.inject(s.fn, {
 			at = "site",
@@ -977,6 +985,58 @@ function M.rtctransition()
 			locals = { eax = { reg = "eax", type = "ptr" } },
 		}, camcell_cb)
 	end
+
+	-- camera cell base reads outside the above pattern (world+0x118 /
+	-- add eax,0x114; mov eax,[eax+4]): leave handle storage pointer in eax
+	-- so the following GetPtr/read picks cameras[slot]
+	local function camcell_slot_cb(ctx)
+		local cell = read_ptr(ctx.eax + 0x118)
+		local slot = act_valid() and actidx() or 0
+		ctx.eax = cell == 0 and 0 or cell + slot * 4
+	end
+	for _, a in ipairs({
+		0x697f9a, 0x697fbe,
+		0x69c9b3, 0x69e33d, 0x69e421, 0x69e4c8, 0x69e575, 0x69e65d,
+		0x69e75d, 0x69e855, 0x69e8b8, 0x69e91f, 0x69ec25,
+	}) do
+		local is_add = a == 0x697f9a or a == 0x697fbe
+		mixin.inject(a, {
+			at = "site",
+			off = 0,
+			len = is_add and 8 or 6,
+			expect = is_add and "\x05\x14\x01\x00\x00\x8B\x40\x04" or "\x8B\x80\x18\x01\x00\x00",
+			locals = { eax = { reg = "eax", type = "ptr" } },
+		}, camcell_slot_cb)
+	end
+
+	-- GTM camera restore calls RestoreVpCamera(world, 0) hardcoded viewport 0
+	mixin.inject("Game_Z::RestoreVpCamera", {
+		at = "head",
+		len = 6,
+		expect = "\xA1\x40\xE7\x92\x00\x53",
+		ret = "void",
+		args = { vp = { t = "i32", idx = 0 } },
+	}, function(ctx)
+		if act_valid() then
+			ctx.vp = actidx()
+		end
+	end)
+
+	-- GTM 0x2e camera bind calls SuspendVpCamera(world, scripted viewport
+	-- 0) to suspend the normal viewport camera; target the activator
+	mixin.inject(0x439af0, {
+		at = "head",
+		len = 6,
+		expect = "\xA1\x40\xE7\x92\x00\x53",
+		ret = "void",
+		conv = "thiscall",
+		stack_bytes = 4,
+		args = { vp = { t = "i32", idx = 0 } },
+	}, function(ctx)
+		if act_valid() then
+			ctx.vp = actidx()
+		end
+	end)
 
 	-- track mover: substitute activator mid for player tracks (call consumed)
 	for _, s in ipairs({
@@ -1168,7 +1228,12 @@ function M.rtctransition()
 		end
 	end)
 
-	-- RtcScripted_G::Update entry: rewrite stored track handles once
+	-- RtcScripted_G::Update entry: rewrite stored track handles whenever
+	-- they hold another player; track entries fill/activate across the whole
+	-- RTC (one leg per track), so keep scanning every frame instead of a
+	-- one-shot latch (later legs used to fall back to player 0). Node-mode
+	-- tracks store a player node handle at +0x2c as well; redirect that to
+	-- the activator's node so the track starts from the activator's position.
 	mixin.inject("RtcScripted_G::Update", {
 		at = "head",
 		len = 15,
@@ -1176,7 +1241,7 @@ function M.rtctransition()
 		ret = "void",
 		args = { a = { t = "f32", idx = 0 } },
 	}, function(ctx)
-		if rget(1) == 0 or rget(3) == 0 or rget(7) ~= 0 then
+		if rget(1) == 0 or rget(3) == 0 then
 			return
 		end
 		local idx = actidx()
@@ -1196,8 +1261,48 @@ function M.rtctransition()
 		end
 		local mid = wmtk.call("ScriptManager_G::GetMainPlayer", idx)
 		local h_mid = handle_value(mid)
+		local h_node_act = nil
+		local player_nodes = {}
+		for s = 0, 3 do
+			local okp, d = pcall(wmtk.debug_player, s)
+			if okp and d and d.ok then
+				player_nodes[s] = { p4a8 = d.p4a8, node = d.auth_node }
+			end
+		end
 		for i = 0, 15 do
 			local slot = ctx.this + 0x118 + i * 0x3c
+			local h2c = read_ptr(slot + 0x2c)
+			if h2c ~= 0 then
+				local node_obj = resolve_handle(slot + 0x2c)
+				if node_obj ~= 0 then
+					local is_other_node = false
+					for s, nd in pairs(player_nodes) do
+						if node_obj == nd.p4a8 or node_obj == nd.node then
+							if s ~= idx then
+								is_other_node = true
+							end
+							break
+						end
+					end
+					if is_other_node then
+						if h_node_act == nil then
+							h_node_act = 0
+							if mid ~= 0 then
+								local agent = read_ptr(mid + 0x84)
+								local wrapper = agent ~= 0 and read_ptr(agent + 0x4a8) or 0
+								if wrapper ~= 0 then
+									local h = wmtk.call("BaseObject_Z::GetHandle", { conv = "thiscall", this = wrapper })
+									h_node_act = h ~= 0 and read_ptr(h) or 0
+								end
+							end
+						end
+						if h_node_act ~= 0 then
+							wmtk.mem.write_ptr(slot + 0x2c, h_node_act)
+							bump_named("trackrw", 59)
+						end
+					end
+				end
+			end
 			if read_ptr(slot + 0x30) ~= 0 then
 				local creature = resolve_handle(slot + 0x30)
 				if creature ~= 0 then
@@ -1214,9 +1319,9 @@ function M.rtctransition()
 						rset(6, 1)
 					end
 					if bit.band(wmtk.mem.read_u32(creature + 0x5c), 8) ~= 0
-						and wmtk.mem.read_u32(creature + 0x128) ~= idx then
+						and wmtk.mem.read_u32(creature + 0x128) ~= idx
+						and h_mid ~= 0 then
 						wmtk.mem.write_ptr(slot + 0x30, h_mid)
-						rset(7, 1)
 						bump_named("trackrw", 59)
 					end
 				end
@@ -1375,34 +1480,47 @@ function M.rtctransition()
 		end
 	end)
 
-	wmtk.patches.rtc_state = blk
-	wmtk.patches.rtc_probe2 = probe2
+	M.rtc_state = blk
+	M.rtc_probe2 = probe2
 	mark("rtctransition")
 	log("wmtk.rtctransitionfix: mixins applied")
 	return true
 end
 
 -- RTC latch maintenance: EndRTC hooks were removed (their caves
--- correlated with load aborts), so clear locked/ending when the engine
--- no longer has a running RTC agent (id 0). Polled on frame throttle.
-function wmtk.hooks.on_frame(dt)
+-- correlated with load aborts), so release the latch once the engine no
+-- longer reports a playing RTC. RTC scripts run on timed messages, so
+-- InterpNextCommand can be quiet for seconds while an RTC is still
+-- running; use the engine's active-RTC flag instead of an idle heuristic.
+function M.on_frame(dt)
 	frame_no = frame_no + 1
-	if frame_no % 30 ~= 0 then
-		return
-	end
-	local st = wmtk.patches.rtc_state
+	local st = M.rtc_state
 	if st == nil then
 		return
 	end
-	-- EndRTC hooks were removed (load aborts): infer RTC end from
-	-- InterpNextCommand activity ceasing for ~2s while latched
-	if wmtk.mem.read_u8(st + 3) ~= 0 and frame_no - last_interp_frame > 120 then
+	-- RtcScripted_G viewport index: Start body resets +0x20 to 0, so keep it
+	-- on the triggering player's viewport while the RTC is locked
+	if wmtk.mem.read_u8(st + 1) ~= 0 and wmtk.mem.read_u8(st + 3) ~= 0 then
+		local sc = wmtk.mem.read_u32(st + 204)
+		local idx = wmtk.mem.read_u8(st + 0)
+		if sc ~= 0 and idx <= 3 then
+			wmtk.mem.write_u32(sc + 0x20, idx)
+		end
+	end
+	if wmtk.mem.read_u8(st + 3) == 0 and wmtk.mem.read_u8(st + 76) == 0 then
+		return
+	end
+	if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") == 0 then
+		wmtk.mem.write_u8(st + 1, 0)
 		wmtk.mem.write_u8(st + 3, 0)
+		wmtk.mem.write_u8(st + 4, 0)
 		wmtk.mem.write_u8(st + 76, 0)
+		wmtk.mem.write_u8(st + 7, 0)
+		wmtk.mem.write_u8(st + 75, 0)
 	end
 end
 
-function wmtk.hooks.on_init()
+function M.on_init()
 	for _, name in ipairs({ "sound", "camera", "gameclip", "mission", "copyblock", "handle130", "fpv", "missiontemplates", "health", "nrjshared", "nrjhud", "allbreak", "p2panels", "camgates", "leveltransition", "rtctransition" }) do
 		local fn = M[name]
 		if type(fn) == "function" then

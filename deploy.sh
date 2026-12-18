@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build wmtk-coop (MinGW cross-compile) and deploy coop.dll + src/*.lua into
-# the WALL-E game mods folder.
+# Build wmtk-coop (MinGW cross-compile) and deploy each mod directory
+# src/<mod>/{cpp,lua} into the WALL-E game mods/<mod> folder.
 #
 # Usage:
 #   ./deploy.sh
@@ -27,7 +27,6 @@ if [[ -z "$GAME_DIR" ]]; then
   exit 1
 fi
 
-DLL="$BUILD_DIR/coop.dll"
 MODS_DIR="$GAME_DIR/mods"
 
 cmake -S . -B "$BUILD_DIR" -G Ninja \
@@ -36,21 +35,40 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
 
 cmake --build "$BUILD_DIR"
 
-if [[ ! -f "$DLL" ]]; then
-  echo "error: expected DLL not found: $DLL" >&2
-  exit 1
-fi
-
 if [[ ! -f "$GAME_DIR/WALL-E.exe" ]]; then
   echo "error: WALL-E.exe not found in game dir: $GAME_DIR" >&2
   echo "       set WMTK_GAME_DIR to the folder containing WALL-E.exe" >&2
   exit 1
 fi
 
-mkdir -p "$MODS_DIR"
-cp -f "$DLL" "$MODS_DIR/coop.dll"
-cp -f src/*.lua "$MODS_DIR/"
+shopt -s nullglob
+for MOD_SRC in src/*/; do
+  MOD_SRC="${MOD_SRC%/}"
+  MOD_NAME="$(basename "$MOD_SRC")"
+  MOD_OUT="$MODS_DIR/$MOD_NAME"
+  DEPLOYED=0
 
-echo "deployed:"
-echo "  $MODS_DIR/coop.dll"
-echo "  $MODS_DIR/*.lua"
+  if [[ -d "$MOD_SRC/cpp" ]]; then
+    DLL="$BUILD_DIR/$MOD_NAME.dll"
+    if [[ ! -f "$DLL" ]]; then
+      echo "error: expected DLL not found: $DLL" >&2
+      exit 1
+    fi
+    mkdir -p "$MOD_OUT"
+    cp -f "$DLL" "$MOD_OUT/$MOD_NAME.dll"
+    echo "  $MOD_OUT/$MOD_NAME.dll"
+    DEPLOYED=1
+  fi
+
+  LUA_FILES=("$MOD_SRC"/lua/*.lua)
+  if (( ${#LUA_FILES[@]} > 0 )); then
+    mkdir -p "$MOD_OUT"
+    cp -f "${LUA_FILES[@]}" "$MOD_OUT/"
+    echo "  $MOD_OUT/*.lua"
+    DEPLOYED=1
+  fi
+
+  if (( DEPLOYED == 0 )); then
+    echo "warning: $MOD_SRC has no cpp/ or lua/ files; skipped" >&2
+  fi
+done

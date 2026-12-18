@@ -9,19 +9,31 @@ that registers the mixin C handlers used by `patches.lua`.
 ## Layout
 
 ```
-CMakeLists.txt          builds coop.dll (external wmtk mod DLL)
-src/                    coop.dll sources and Lua mods
-  patches_mixin.cpp     mixin.inject_c C handlers (gmp_bind, rtc captures,
+CMakeLists.txt          builds one <mod>.dll per src/<mod>/cpp directory
+deploy.sh               builds and deploys each src/<mod>/ into mods/<mod>/
+src/
+  <mod>/                one mod, named after the directory
+    cpp/                all *.cpp compiled into <mod>.dll
+    lua/                folder mod files (_META.lua, init.lua, *.lua)
+  coop/                 co-op mod
+    cpp/
+      patches_mixin.cpp mixin.inject_c C handlers (gmp_bind, rtc captures,
                         cam_clear_unsetup, ...)
-  coop.lua              split-screen co-op state machine + ImGui panel
-  patches.lua           engine crash/gameplay fixes via wmtk mixin API
-  asm.lua               asm.build byte builder
-  dbg.lua               debug/inspection helpers
+    lua/
+      _META.lua         metadata (dlls = { "coop.dll" })
+      init.lua          entry: loads local modules, returns _wmtk.hooks + exports
+      coop.lua          split-screen co-op state machine + ImGui panel
+      patches.lua       engine crash/gameplay fixes via wmtk mixin API
+      asm.lua           asm.build byte builder
+      dbg.lua           debug/inspection helpers
   zzrtcprobe.lua        temporary RTC diagnostic probe
 external/wmtk/          git submodule (wmtk core: public headers + generated
                         wmtk.d.lua for LuaLS)
 cmake/                  MinGW / widberg LLVM toolchains
 ```
+
+Add a mod by creating `src/<name>/cpp` and/or `src/<name>/lua`; the folder
+name is the DLL and game mod folder name.
 
 ## Building (Linux MinGW cross-compile)
 
@@ -40,8 +52,8 @@ wmtk (clang-cl + lld-link).
 
 ## Deploying
 
-Copy `coop.dll` and `src/*.lua` into the game's `mods/` folder next to
-`dinput8.dll`, or run:
+Copy each `src/<mod>/<mod>.dll` and `src/<mod>/lua/*.lua` into the game's
+`mods/<mod>/` folder next to `dinput8.dll`, or run:
 
 ```sh
 ./deploy.sh
@@ -50,6 +62,6 @@ Copy `coop.dll` and `src/*.lua` into the game's `mods/` folder next to
 Set `WMTK_GAME_DIR` in the environment or in `.env` next to `deploy.sh`
 (see `.env.example`).
 
-wmtk core loads every `mods/*.dll` before loading `mods/*.lua`, so the C
-handlers registered by `coop.dll` are ready when `patches.lua` installs its
-mixin hooks.
+wmtk core loads `_META.dlls` for each folder mod before running `init.lua`,
+so the C handlers registered by `coop.dll` are ready when `patches.lua`
+installs its mixin hooks.

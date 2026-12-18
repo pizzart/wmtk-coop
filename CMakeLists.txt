@@ -58,6 +58,8 @@ set(WMTK_GIT_TAG "master" CACHE STRING "wmtk git branch/tag/commit")
 set(WMTK_HEADERS_DIR "" CACHE PATH "Existing wmtk checkout for headers (skips FetchContent)")
 if(WMTK_HEADERS_DIR)
   set(WMTK_INCLUDE_DIR "${WMTK_HEADERS_DIR}/include")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/include/wmtk/mod_api.h")
+  set(WMTK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/include")
 elseif(EXISTS "${WMTK_SUBMODULE_DIR}/include/wmtk/mod_api.h")
   set(WMTK_INCLUDE_DIR "${WMTK_SUBMODULE_DIR}/include")
 else()
@@ -75,7 +77,20 @@ if(NOT EXISTS "${WMTK_INCLUDE_DIR}/wmtk/mod_api.h")
   message(FATAL_ERROR "wmtk headers not found at ${WMTK_INCLUDE_DIR}")
 endif()
 
-# External mod DLL loaded from mods/ before Lua mods.
-add_library(wmtk_coop SHARED src/patches_mixin.cpp)
-set_target_properties(wmtk_coop PROPERTIES OUTPUT_NAME "coop" PREFIX "")
-target_include_directories(wmtk_coop PRIVATE "${WMTK_INCLUDE_DIR}")
+# Each directory src/<mod>/ is one mod. C++ sources in src/<mod>/cpp build
+# into its DLL (src/<mod>/<mod>.dll); Lua sources under src/<mod>/lua deploy
+# as the folder mod mods/<mod>/ in the game directory.
+file(GLOB MOD_DIRS LIST_DIRECTORIES true CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*")
+foreach(MOD_DIR IN LISTS MOD_DIRS)
+  if(NOT IS_DIRECTORY "${MOD_DIR}/cpp")
+    continue()
+  endif()
+  get_filename_component(MOD_NAME "${MOD_DIR}" NAME)
+  file(GLOB MOD_SOURCES CONFIGURE_DEPENDS "${MOD_DIR}/cpp/*.cpp")
+  if(MOD_SOURCES)
+    add_library(${MOD_NAME} SHARED ${MOD_SOURCES})
+    set_target_properties(${MOD_NAME} PROPERTIES OUTPUT_NAME "${MOD_NAME}" PREFIX "")
+    target_include_directories(${MOD_NAME} PRIVATE "${WMTK_INCLUDE_DIR}")
+  endif()
+endforeach()

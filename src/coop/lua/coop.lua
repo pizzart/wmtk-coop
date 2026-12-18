@@ -8,23 +8,18 @@
 --   wmtk.world.get_current()          active level name (MENU in the menu)
 --   wmtk.mem.read_*/write_*                   raw memory access
 --   wmtk.g.*()                                current global object pointers
---   wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
+--   _wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
 --
--- Engine crash patches live in src/patches.lua (wmtk.patches)
+-- Engine crash patches live in patches.lua (returned as `patches`)
 -- Toggle the overlay with ~ (tilde). The "wmtk Co-op" panel (drawn via
--- wmtk.ui in wmtk.hooks.on_imgui) calls coop.enable(n)/coop.disable()
--- Co-op API lives in the global `coop` table: coop.enable/disable/status/
--- play_level_multi
-
-_META = {
-	deps = { "patches" },
-}
+-- wmtk.ui in init.lua on_imgui) calls coop.start()/coop.stop()
+-- Co-op API is returned from this module: coop.start/stop/status/teleport
 
 local log = wmtk.log.info
 local warn = wmtk.log.warn
 local ui = wmtk.ui
 
-coop = coop or {}
+local coop = {}
 
 local S = {
 	char_ids = { 1, 2 },
@@ -78,6 +73,69 @@ local function prepare_level_load()
 	wmtk.thread.wait(0.1)
 end
 
+-- PlayLevel/PlayLevelMulti queues the load but the engine hangs if any RTC
+-- is still active (the load starts from the RTC update path); wait for
+-- all running RTCs to finish before issuing the command.
+local function wait_rtc_finished()
+	for _ = 1, 1200 do
+		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") == 0 then
+			return true
+		end
+		wmtk.thread.wait(0.05)
+	end
+	warn("wmtk: coop: RTC still active after wait")
+	return false
+end
+
+-- After PlayLevelMulti, wait for the level to finish loading, the intro RTC
+-- to finish and the dialog it leaves behind to close before continuing
+-- (SetSPLIT/teleport during load or with that dialog left open stalls the
+-- transition and the players never reach the level).
+local function wait_mp_loaded(want_players)
+	wmtk.thread.wait(0.5)
+	local loaded = false
+	for i = 1, 1200 do
+		if wmtk.menu_dialog_count() > 0 then
+			wmtk.close_menu_dialogs()
+		end
+		local x = wmtk.get_position(0)
+		if x ~= nil and wmtk.player_count() >= want_players then
+			loaded = true
+			break
+		end
+		wmtk.thread.wait(0.05)
+	end
+	if not loaded then
+		warn("wmtk: coop: level load wait timed out")
+		return false
+	end
+	-- finish the level intro RTC (it may start right after the load)
+	if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") ~= 0 then
+		wait_rtc_finished()
+	end
+	-- its end opens a dialog a moment later; close it and stay quiet once
+	-- no RTC is running and no dialog is visible for one second
+	local quiet = 0
+	for i = 1, 400 do
+		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") ~= 0 then
+			wait_rtc_finished()
+			quiet = 0
+		end
+		if wmtk.menu_dialog_count() > 0 then
+			wmtk.close_menu_dialogs()
+			quiet = 0
+		else
+			quiet = quiet + 1
+			if quiet >= 20 then
+				return true
+			end
+		end
+		wmtk.thread.wait(0.05)
+	end
+	warn("wmtk: coop: post-load wait timed out")
+	return false
+end
+
 function coop.start()
 	local w = current_world()
 	local chars = {}
@@ -92,13 +150,15 @@ function coop.start()
 	local cmd = table.concat(parts, " ")
 
 	wmtk.thread.defer(function()
+		wait_rtc_finished()
 		prepare_level_load()
+		wait_rtc_finished()
 		-- load "chapter" instead of just "level"
 		local flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
 		wmtk.mem.write_u8(flag, 1)
 
 		exec(cmd)
-		wmtk.thread.wait(1)
+		wait_mp_loaded(S.player_count_setup)
 		exec("SetSPLIT")
 		local x, y, z = wmtk.get_position(0)
 		if x ~= nil then
@@ -119,6 +179,7 @@ function coop.stop()
 	if w then
 		wmtk.thread.defer(function()
 			prepare_level_load()
+			wait_rtc_finished()
 			wmtk.exec_console(string.format("SwitchGameToMono %s", w))
 			log("wmtk: co-op disabled")
 		end)
@@ -165,7 +226,7 @@ end
 -- ImGui panel - drawn through the wmtk.ui bindings every frame
 -- ---------------------------------------------------------------------------
 
-function wmtk.hooks.on_imgui()
+function coop.on_imgui()
 	if not wmtk.overlay_open() then
 		return
 	end
@@ -211,6 +272,8 @@ function wmtk.hooks.on_imgui()
 	ui.end_()
 end
 
-function wmtk.hooks.on_init()
-	log("coop.lua loaded - use the mod panel")
+function coop.on_init()
+	log("coop: loaded - use the mod panel")
 end
+
+return coop
