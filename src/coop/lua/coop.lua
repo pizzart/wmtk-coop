@@ -15,18 +15,18 @@
 -- wmtk.ui in init.lua on_imgui) calls coop.start()/coop.stop()
 -- Co-op API is returned from this module: coop.start/stop/status/teleport
 
-local log = wmtk.log.info
-local warn = wmtk.log.warn
-local ui = wmtk.ui
+const log = wmtk.log.info
+const warn = wmtk.log.warn
+const ui = wmtk.ui
 
-local coop = {}
+const coop = {}
 
-local S = {
+const S = {
 	char_ids = { 1, 2 },
 	player_count_setup = 2,
 }
 
-local PERSONAS = {
+const PERSONAS = {
 	"P_WALLE",
 	"P_WCLEAN",
 	"P_W_BUTT",
@@ -38,8 +38,8 @@ local PERSONAS = {
 	"P_W_BLUE",
 }
 
-local current_world = wmtk.world.get_current
-local exec = wmtk.exec
+const current_world = wmtk.world.get_current
+const exec = wmtk.exec
 
 -- ---------------------------------------------------------------------------
 -- per-level fix table
@@ -49,7 +49,7 @@ local exec = wmtk.exec
 -- Each hook receives (world_name) and runs every frame while state=="active"
 -- ---------------------------------------------------------------------------
 
-local level_fixes = {
+const level_fixes = {
 	-- TU_EARTH = {
 	--     on_enter = function(world) ... end
 	--     on_mission_end = function(world) ... end,  -- RTC/mission-end assumes P1 only
@@ -98,26 +98,26 @@ local function wait_mp_loaded(want_players)
 		if wmtk.menu_dialog_count() > 0 then
 			wmtk.close_menu_dialogs()
 		end
-		local x = wmtk.get_position(0)
-		if x ~= nil and wmtk.player_count() >= want_players then
+		const x = wmtk.get_position(0)
+		if x != nil && wmtk.player_count() >= want_players then
 			loaded = true
 			break
 		end
 		wmtk.thread.wait(0.05)
 	end
-	if not loaded then
+	if !loaded then
 		warn("wmtk: coop: level load wait timed out")
 		return false
 	end
 	-- finish the level intro RTC (it may start right after the load)
-	if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") ~= 0 then
+	if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") != 0 then
 		wait_rtc_finished()
 	end
 	-- its end opens a dialog a moment later; close it and stay quiet once
 	-- no RTC is running and no dialog is visible for one second
 	local quiet = 0
 	for i = 1, 400 do
-		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") ~= 0 then
+		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") != 0 then
 			wait_rtc_finished()
 			quiet = 0
 		end
@@ -125,7 +125,7 @@ local function wait_mp_loaded(want_players)
 			wmtk.close_menu_dialogs()
 			quiet = 0
 		else
-			quiet = quiet + 1
+			quiet += 1
 			if quiet >= 20 then
 				return true
 			end
@@ -137,37 +137,37 @@ local function wait_mp_loaded(want_players)
 end
 
 function coop.start()
-	local w = current_world()
-	local chars = {}
+	const w = current_world()
+	const chars = {}
 	for i, idx in ipairs(S.char_ids) do
 		chars[i] = PERSONAS[idx]
 	end
 
-	local parts = { "PlayLevelMulti", w }
+	const parts = { "PlayLevelMulti", w }
 	for _, c in ipairs(chars) do
 		parts[#parts + 1] = c
 	end
-	local cmd = table.concat(parts, " ")
+	const cmd = table.concat(parts, " ")
 
 	wmtk.thread.defer(function()
 		wait_rtc_finished()
 		prepare_level_load()
 		wait_rtc_finished()
 		-- load "chapter" instead of just "level"
-		local flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
+		const flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
 		wmtk.mem.write_u8(flag, 1)
 
 		exec(cmd)
 		wait_mp_loaded(S.player_count_setup)
 		exec("SetSPLIT")
-		local x, y, z = wmtk.get_position(0)
-		if x ~= nil then
-			for i, _ in ipairs(S.char_ids) do
+		const x, y, z = wmtk.get_position(0)
+		if x != nil then
+			for i in ipairs(S.char_ids) do
 				coop.teleport(x + 1, y, z, i - 1, true)
 			end
 		end
-		local gd = wmtk.g.game_data()
-		local sp = wmtk.mem.read_bytes(gd + 0x4e0, 0x1c)
+		const gd = wmtk.g.game_data()
+		const sp = wmtk.mem.read_bytes(gd + 0x4e0, 0x1c)
 		for slot = 0, S.player_count_setup - 1 do
 			wmtk.mem.write_bytes(gd + 0x4fc + slot * 0x1c, sp)
 		end
@@ -175,7 +175,7 @@ function coop.start()
 end
 
 function coop.stop()
-	local w = current_world()
+	const w = current_world()
 	if w then
 		wmtk.thread.defer(function()
 			prepare_level_load()
@@ -199,18 +199,18 @@ end
 -- engine consumed the request, so respawning stays where it was
 -- Returns the number of players queued (-1 on failure)
 function coop.teleport(x, y, z, slot, set_spawn)
-	local s = slot and tonumber(slot) or nil
-	local done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn and true or false)
+	const s = slot ? tonumber(slot) : nil
+	const done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn ? true : false)
 	return done
 end
 
 function coop.teleport_from_to(p_to_tp, p_to_get)
-	local x, y, z = wmtk.get_position(p_to_get)
-	if x == nil or y == nil or z == nil then
+	const x, y, z = wmtk.get_position(p_to_get)
+	if x == nil || y == nil || z == nil then
 		return
 	end
 
-	local done = wmtk.teleport(x, y, z, p_to_tp, false)
+	const done = wmtk.teleport(x, y, z, p_to_tp, false)
 	return done
 end
 
@@ -218,7 +218,7 @@ end
 -- hexdump, poke_*) live in src/dbg.lua as dbg.*
 
 function coop.status()
-	local w = current_world() or "?"
+	const w = current_world() ?? "?"
 	return string.format("wmtk: players=%d world=%s", S.player_count_setup, w)
 end
 
@@ -227,12 +227,12 @@ end
 -- ---------------------------------------------------------------------------
 
 function coop.on_imgui()
-	if not wmtk.overlay_open() then
+	if !wmtk.overlay_open() then
 		return
 	end
 
 	ui.begin("multiplayer mod")
-	local changed, players = ui.slider_int("Players", S.player_count_setup, 2, 4, nil, ui.slider_flags.always_clamp)
+	const changed, players = ui.slider_int("Players", S.player_count_setup, 2, 4, nil, ui.slider_flags.always_clamp)
 	if changed then
 		S.player_count_setup = players
 		for i = #S.char_ids, 1, -1 do
@@ -255,7 +255,7 @@ function coop.on_imgui()
 	for i = 1, S.player_count_setup do
 		local _, s = ui.calc_text_size(tostring(i))
 		ui.set_next_item_width(x_avail / S.player_count_setup - s * 2)
-		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i] or 1, PERSONAS)
+		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i] ?? 1, PERSONAS)
 		ui.same_line()
 	end
 	ui.new_line()
@@ -264,9 +264,9 @@ function coop.on_imgui()
 	ui.text(
 		string.format(
 			"engine_ready=%d tsc=0x%08X level=0x%08X",
-			wmtk.engine_ready() and 1 or 0,
-			math.floor(wmtk.g.tsc_state() or 0),
-			math.floor(wmtk.g.level() or 0)
+			wmtk.engine_ready() ? 1 : 0,
+			math.floor(wmtk.g.tsc_state() ?? 0),
+			math.floor(wmtk.g.level() ?? 0)
 		)
 	)
 	ui.end_()

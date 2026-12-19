@@ -15,9 +15,9 @@
 -- build()). Labels may be defined anywhere, including past the final jmp.
 -- build() asserts on unknown labels.
 
-local A = asm
+const A = asm
 
-local B = {}
+const B = {}
 B.__index = B
 
 function A.build(at)
@@ -26,7 +26,7 @@ end
 
 function B:raw(s)
 	self.parts[#self.parts + 1] = s
-	self.off = self.off + #s
+	self.off += #s
 	return self
 end
 
@@ -40,7 +40,7 @@ function B:len()
 end
 
 -- position-independent encoders: direct passthrough to the C++ encoders
-local PASSTHROUGH = {
+const PASSTHROUGH = {
 	"test",
 	"mov",
 	"mov_mem",
@@ -76,9 +76,7 @@ local PASSTHROUGH = {
 	"nop",
 }
 for _, name in ipairs(PASSTHROUGH) do
-	B[name] = function(self, ...)
-		return self:raw(A[name](...))
-	end
+	B[name] = |self, ...| -> self:raw(A[name](...))
 end
 
 -- relative 5-byte forms: jmp/call (1-byte opcode + rel32)
@@ -99,7 +97,7 @@ function B:call(t)
 end
 
 -- relative 6-byte forms: jcc rel32 (0F 8x + rel32)
-local JCC = {
+const JCC = {
 	jz = "\x84",
 	jnz = "\x85",
 	jne = "\x85",
@@ -150,7 +148,7 @@ end
 
 local function jump_cc(self, cc, t)
 	assert(JCC[cc], "asm.build: unknown jcc " .. tostring(cc))
-	local f = self[cc]
+	const f = self[cc]
 	return f(self, t)
 end
 
@@ -172,9 +170,9 @@ end
 function B:build()
 	local s = table.concat(self.parts)
 	for _, f in ipairs(self.fixups) do
-		local target = self.labels[f.label]
-		assert(target ~= nil, "asm.build: unknown label " .. tostring(f.label))
-		local rel = (self.at + target) - (self.at + f.pos + 4)
+		const target = self.labels[f.label]
+		assert(target != nil, "asm.build: unknown label " .. tostring(f.label))
+		const rel = (self.at + target) - (self.at + f.pos + 4)
 		s = s:sub(1, f.pos) .. A.u32(rel) .. s:sub(f.pos + 5)
 	end
 	return s

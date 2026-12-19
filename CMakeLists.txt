@@ -41,33 +41,29 @@ add_compile_definitions("_CRT_SECURE_NO_DEPRECATE" "_CRT_SECURE_NO_WARNINGS")
 set(CMAKE_CXX_STANDARD 23 CACHE INTERNAL "")
 set(CMAKE_CXX_STANDARD_REQUIRED ON CACHE INTERNAL "")
 
-# wmtk headers + generated wmtk.d.lua come from the external/wmtk git
-# submodule when initialized. WMTK_HEADERS_DIR can point at another wmtk
-# checkout; otherwise fall back to FetchContent (sibling checkout or git URL).
+# wmtk headers + generated wmtk.d.lua come from an existing checkout when
+# available (WMTK_HEADERS_DIR or sibling ../wmtk), otherwise FetchContent
+# clones and updates external/wmtk from git at configure time. When
+# WMTK_GIT_TAG names a branch, GIT_REMOTE_UPDATE_STRATEGY CHECKOUT keeps the
+# checkout on that branch's latest commit without pinned submodule updates.
 include(FetchContent)
-set(WMTK_SUBMODULE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/wmtk")
-set(WMTK_GIT_REPOSITORY "" CACHE STRING "Git repository containing wmtk headers")
-if(NOT WMTK_GIT_REPOSITORY)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/.git")
-    set(WMTK_GIT_REPOSITORY "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk")
-  else()
-    set(WMTK_GIT_REPOSITORY "https://github.com/pizzart/wmtk.git")
-  endif()
-endif()
+option(WMTK_USE_LOCAL_SIBLING "Use ../wmtk checkout when present" ON)
+set(WMTK_GIT_REPOSITORY "https://github.com/pizzart/wmtk.git" CACHE STRING "Git repository containing wmtk headers")
 set(WMTK_GIT_TAG "master" CACHE STRING "wmtk git branch/tag/commit")
 set(WMTK_HEADERS_DIR "" CACHE PATH "Existing wmtk checkout for headers (skips FetchContent)")
+set(WMTK_CHECKOUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/wmtk")
 if(WMTK_HEADERS_DIR)
   set(WMTK_INCLUDE_DIR "${WMTK_HEADERS_DIR}/include")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/include/wmtk/mod_api.h")
+elseif(WMTK_USE_LOCAL_SIBLING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/include/wmtk/mod_api.h")
   set(WMTK_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../wmtk/include")
-elseif(EXISTS "${WMTK_SUBMODULE_DIR}/include/wmtk/mod_api.h")
-  set(WMTK_INCLUDE_DIR "${WMTK_SUBMODULE_DIR}/include")
 else()
   FetchContent_Declare(wmtk_headers
     GIT_REPOSITORY "${WMTK_GIT_REPOSITORY}"
     GIT_TAG "${WMTK_GIT_TAG}"
     GIT_SHALLOW TRUE
     GIT_SUBMODULES ""
+    GIT_REMOTE_UPDATE_STRATEGY CHECKOUT
+    SOURCE_DIR "${WMTK_CHECKOUT_DIR}"
     SOURCE_SUBDIR "no-cmake-subdir")
   FetchContent_MakeAvailable(wmtk_headers)
   set(WMTK_INCLUDE_DIR "${wmtk_headers_SOURCE_DIR}/include")

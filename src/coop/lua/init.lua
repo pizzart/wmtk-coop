@@ -3,21 +3,21 @@
 -- exposes the mod API on wmtk.mods.coop for console use.
 
 require("asm")
-local patches = require("patches")
-local dbg = require("dbg")
-local coop = require("coop")
+const patches = require("patches")
+const dbg = require("dbg")
+const coop = require("coop")
 
 return {
 	_wmtk = {
 		hooks = {
-			on_init = function()
+			on_init = || -> do
 				patches.on_init()
 				coop.on_init()
 			end,
-			on_frame = function(dt)
+			on_frame = |dt| -> do
 				patches.on_frame(dt)
 			end,
-			on_imgui = function()
+			on_imgui = || -> do
 				coop.on_imgui()
 			end,
 		},

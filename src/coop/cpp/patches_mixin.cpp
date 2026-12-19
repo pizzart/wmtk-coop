@@ -14,6 +14,7 @@
 #include <wmtk/mod_api.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -52,19 +53,48 @@ constexpr int kPanelWant = 0;
 constexpr int kPanelSaved = 1;
 constexpr int kPanelActive = 2;
 
+// Per-template panel attribution block (state_block("p2owner", 1024))
+constexpr size_t kOwnerBlockSize = 1024;
+constexpr int kOwnerSlots = 32;
+constexpr int kOwnerEntrySize = 16;
+constexpr int kOwnerTpl = 0;
+constexpr int kOwnerVol = 4;
+constexpr int kOwnerOwner = 8;
+constexpr int kOwnerSaved = 9;
+constexpr int kOwnerActive = 10;
+constexpr int kOwnerSeq = 12;
+
+enum class OwnerReg { None, Esi, EsiMinus3dc, EsiMinus54, Ebx, Edi, Tls };
+
+struct GmpRule {
+  uintptr_t ra;
+  OwnerReg reg;
+  bool by_vol;
+};
+
+thread_local uint32_t g_tpl_capture = 0;
+
 typedef uint32_t (*GmpFn)(void *, int) WMTK_COOP_THISCALL;
 typedef uint32_t (*NbFn)();
 typedef uint32_t ResolveHandleImpl(void *, const uint32_t *) WMTK_COOP_THISCALL;
 using ResolveHandleFn = ResolveHandleImpl *;
 typedef uint32_t (*Slot34Fn)(void *, int) WMTK_COOP_THISCALL;
+typedef uint32_t GetCameraNodeImpl(void *) WMTK_COOP_THISCALL;
+using GetCameraNodeFn = GetCameraNodeImpl *;
+typedef uint32_t DummyGenVisibleImpl(void *, uint32_t, uint32_t,
+                                     uint32_t) WMTK_COOP_THISCALL;
+using DummyGenVisibleFn = DummyGenVisibleImpl *;
 
 GmpFn g_gmp = nullptr;
 NbFn g_nb = nullptr;
 ResolveHandleFn g_resolve_handle = nullptr;
+GetCameraNodeFn g_get_camera_node = nullptr;
+DummyGenVisibleFn g_dummy_visible = nullptr;
 
 std::vector<uintptr_t> g_gwants;
 std::vector<uintptr_t> g_lsaves;
 std::vector<uintptr_t> g_rtcs;
+std::vector<GmpRule> g_gmp_rules;
 uintptr_t g_leveltrans_ret = 0;
 
 uintptr_t runtime_of_pref(uintptr_t pref) {
@@ -89,12 +119,22 @@ bool read_u32(uintptr_t addr, uint32_t &out) {
          g_api->mem_read(addr, &out, sizeof(out)) != 0;
 }
 
+bool read_f32(uintptr_t addr, float &out) {
+  return g_api != nullptr && g_api->mem_read != nullptr &&
+         g_api->mem_read(addr, &out, sizeof(out)) != 0;
+}
+
 bool write_u8(uintptr_t addr, uint8_t value) {
   return g_api != nullptr && g_api->mem_write != nullptr &&
          g_api->mem_write(addr, &value, sizeof(value)) != 0;
 }
 
 bool write_u32(uintptr_t addr, uint32_t value) {
+  return g_api != nullptr && g_api->mem_write != nullptr &&
+         g_api->mem_write(addr, &value, sizeof(value)) != 0;
+}
+
+bool write_f32(uintptr_t addr, float value) {
   return g_api != nullptr && g_api->mem_write != nullptr &&
          g_api->mem_write(addr, &value, sizeof(value)) != 0;
 }
@@ -143,12 +183,131 @@ bool in_set(const std::vector<uintptr_t> &set, uintptr_t v) {
 
 int32_t clamp3(uint8_t v) { return v <= 3 ? v : 0; }
 
+uint8_t *owner_block() {
+  return static_cast<uint8_t *>(state_block("p2owner", kOwnerBlockSize));
+}
+
+bool owner_lookup(uint32_t key, bool by_vol, uint8_t &owner, uint8_t &saved) {
+  if (key == 0)
+    return false;
+  auto *blk = owner_block();
+  if (blk == nullptr)
+    return false;
+  for (int i = 0; i < kOwnerSlots; ++i) {
+    uint8_t *e = blk + i * kOwnerEntrySize;
+    uint32_t tpl = 0;
+    uint32_t vol = 0;
+    std::memcpy(&tpl, e + kOwnerTpl, sizeof(tpl));
+    std::memcpy(&vol, e + kOwnerVol, sizeof(vol));
+    if ((!by_vol && tpl == key) || (by_vol && vol == key)) {
+      owner = e[kOwnerOwner];
+      saved = e[kOwnerSaved];
+      return true;
+    }
+  }
+  return false;
+}
+
+uint8_t *owner_entry_by_tpl(uint8_t *blk, uint32_t tpl) {
+  if (blk == nullptr || tpl == 0)
+    return nullptr;
+  for (int i = 0; i < kOwnerSlots; ++i) {
+    uint8_t *e = blk + i * kOwnerEntrySize;
+    uint32_t t = 0;
+    std::memcpy(&t, e + kOwnerTpl, sizeof(t));
+    if (t == tpl)
+      return e;
+  }
+  return nullptr;
+}
+
+uint8_t *owner_entry_by_vol(uint8_t *blk, uint32_t vol) {
+  if (blk == nullptr || vol == 0)
+    return nullptr;
+  for (int i = 0; i < kOwnerSlots; ++i) {
+    uint8_t *e = blk + i * kOwnerEntrySize;
+    uint32_t v = 0;
+    std::memcpy(&v, e + kOwnerVol, sizeof(v));
+    if (v == vol)
+      return e;
+  }
+  return nullptr;
+}
+
+void owner_refresh_global(uint8_t *own, uint8_t *panel) {
+  if (own == nullptr || panel == nullptr)
+    return;
+  uint32_t best_seq = 0;
+  int best_owner = -1;
+  for (int i = 0; i < kOwnerSlots; ++i) {
+    uint8_t *e = own + i * kOwnerEntrySize;
+    if (e[kOwnerActive] == 0)
+      continue;
+    uint32_t seq = 0;
+    std::memcpy(&seq, e + kOwnerSeq, sizeof(seq));
+    if (best_owner < 0 || seq > best_seq) {
+      best_seq = seq;
+      best_owner = e[kOwnerOwner];
+    }
+  }
+  if (best_owner >= 0) {
+    panel[kPanelWant] = static_cast<uint8_t>(clamp3(best_owner));
+    panel[kPanelActive] = 1;
+  } else {
+    panel[kPanelWant] = 0;
+    panel[kPanelActive] = 0;
+  }
+}
+
+int p2_tpl_capture(WmtkHookCtx *ctx) {
+  g_tpl_capture = ctx->ecx;
+  return WMTK_ACT_PASS;
+}
+
 int gmp_bind(WmtkHookCtx *ctx) {
   const uintptr_t ra = ctx->return_addr;
   if (in_set(g_gwants, ra) || in_set(g_lsaves, ra)) {
     const auto *panel =
         static_cast<const uint8_t *>(g_api->state_block("p2panel", 64));
-    uint8_t v = in_set(g_gwants, ra) ? panel[kPanelWant] : panel[kPanelSaved];
+    const bool is_saved = in_set(g_lsaves, ra);
+    uint8_t v = panel != nullptr
+                    ? (is_saved ? panel[kPanelSaved] : panel[kPanelWant])
+                    : 0;
+    uint32_t key = 0;
+    bool by_vol = false;
+    for (const auto &rule : g_gmp_rules) {
+      if (rule.ra != ra)
+        continue;
+      by_vol = rule.by_vol;
+      switch (rule.reg) {
+      case OwnerReg::Esi:
+        key = ctx->esi;
+        break;
+      case OwnerReg::EsiMinus3dc:
+        key = ctx->esi - 0x3dc;
+        break;
+      case OwnerReg::EsiMinus54:
+        key = ctx->esi - 0x54;
+        break;
+      case OwnerReg::Ebx:
+        key = ctx->ebx;
+        break;
+      case OwnerReg::Edi:
+        key = ctx->edi;
+        break;
+      case OwnerReg::Tls:
+        key = g_tpl_capture;
+        break;
+      default:
+        key = 0;
+        break;
+      }
+      break;
+    }
+    uint8_t owner = 0;
+    uint8_t saved = 0;
+    if (key != 0 && owner_lookup(key, by_vol, owner, saved))
+      v = is_saved ? saved : owner;
     wmtk_ctx_set_arg(ctx, 0, static_cast<uint32_t>(clamp3(v)));
     return WMTK_ACT_PASS;
   }
@@ -184,21 +343,14 @@ int gmp_bind(WmtkHookCtx *ctx) {
 // volume/physics thread, so they must not enter Lua (old asm caves ran
 // inline on the calling thread). Resolves the entering pawn and stores
 // actidx/valid/armed into the rtc state block (offsets: idx0 valid1
-// ctr2 locked3 armed4 site5); kind36 also checks vol+0x70 already-fired
+// ctr2 locked3 armed4 site5). slot36's vol+0x70 gate guards only the
+// original preload body; capture must record every player entry (second
+// player entering an already-fired volume still supplies attribution).
 int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
-  log_warn("wmtk.rtcdbg: cap%d entry ecx=0x%X", kind,
-           static_cast<unsigned>(ctx->ecx));
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
-  if (kind == 36) {
-    uint8_t fired = 0;
-    if (!read_u8(ctx->ecx + 0x70, fired) || fired != 0)
-      return WMTK_ACT_PASS;
-  }
   const uint32_t handle_ptr = wmtk_ctx_arg(ctx, 0);
-  log_warn("wmtk.rtcdbg: cap%d handle_ptr=0x%X ecx=0x%X", kind,
-           static_cast<unsigned>(handle_ptr), static_cast<unsigned>(ctx->ecx));
   uint32_t handle = 0;
   void *lvl = global_object("level");
   if (lvl == nullptr || g_resolve_handle == nullptr ||
@@ -210,8 +362,6 @@ int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
   if (pawn == 0 || !read_u32(pawn + 0x5c, flags) || (flags & 8) == 0 ||
       !read_u32(pawn + 0x128, idx) || idx > 3)
     return WMTK_ACT_PASS;
-  log_warn("wmtk.rtcdbg: cap%d pawn=0x%X idx=%d", kind,
-           static_cast<unsigned>(pawn), static_cast<int>(idx));
   blk[kRtcPendIdx] = static_cast<uint8_t>(idx);
   blk[kRtcPendValid] = 1;
   blk[kRtcPendSite] = static_cast<uint8_t>(site_id);
@@ -328,28 +478,172 @@ uint32_t camobj_of(uint32_t idx) {
   return resolve_handle(lvl, as_handle_ptr(field));
 }
 
+// dummygen: DummyGenerator_G::vfunc_13 (0x749e70) builds enemy
+// generator visibility data from cameraAgentHandles[0] only. Hook loop
+// head 0x749ff6 (mov edx,[edi+0x30]; mov esi,[edx+ebp*4]) and, when
+// camera 0 cannot see the generator, try the remaining player cameras.
+// On any hit write that camera's {Camera_Z*, dir} into vfunc_13 frame
+// locals esp+0x28..0x34; the original sub_74a470 call then accepts it
+struct CamVisData {
+  uint32_t cam;
+  float dir[3];
+};
+
+bool cam_vis_for_slot(void *lvl, uint32_t world, int idx, CamVisData &out) {
+  uint32_t cam_array = 0;
+  if (!read_u32(static_cast<uintptr_t>(world) + 0x118, cam_array) ||
+      cam_array == 0)
+    return false;
+  const uint32_t agent =
+      resolve_handle(lvl, as_handle_ptr(cam_array + idx * 4));
+  if (agent == 0)
+    return false;
+  uint32_t vt = 0;
+  if (!read_u32(agent, vt) || vt != runtime_of_pref(0x7b3874))
+    return false;
+  uint32_t fn = 0;
+  if (!read_u32(vt + 0x88, fn) || fn != runtime_of_pref(0x401210))
+    return false;
+  const uint32_t cam = resolve_handle(lvl, as_handle_ptr(agent + 0x60));
+  if (cam == 0 || g_get_camera_node == nullptr)
+    return false;
+  const uint32_t node_cell =
+      g_get_camera_node(reinterpret_cast<void *>(static_cast<uintptr_t>(cam)));
+  if (node_cell == 0)
+    return false;
+  const uint32_t node = resolve_handle(lvl, as_handle_ptr(node_cell));
+  if (node == 0)
+    return false;
+  uint32_t comp = 0;
+  if (!read_u32(node + 0x130, comp) || comp == 0)
+    return false;
+  float tx, ty, tz, px, py, pz;
+  if (!read_f32(comp + 0x574, tx) || !read_f32(comp + 0x578, ty) ||
+      !read_f32(comp + 0x57c, tz) || !read_f32(comp + 0x580, px) ||
+      !read_f32(comp + 0x584, py) || !read_f32(comp + 0x588, pz))
+    return false;
+  float dx = tx - px;
+  float dy = ty - py;
+  float dz = tz - pz;
+  const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (len > 0.0f) {
+    const float inv = 1.0f / len;
+    dx *= inv;
+    dy *= inv;
+    dz *= inv;
+  }
+  out.cam = comp;
+  out.dir[0] = dx;
+  out.dir[1] = dy;
+  out.dir[2] = dz;
+  return true;
+}
+
+int dummygen_vis(WmtkHookCtx *ctx) {
+  uint32_t gens = 0;
+  if (!read_u32(static_cast<uintptr_t>(ctx->edi) + 0x30, gens))
+    return WMTK_ACT_PASS;
+  ctx->edx = gens;
+  uint32_t gen = 0;
+  if (!read_u32(static_cast<uintptr_t>(gens) + ctx->ebp * 4, gen)) {
+    ctx->esi = 0;
+    return WMTK_ACT_PASS;
+  }
+  ctx->esi = gen;
+  if (gen == 0)
+    return WMTK_ACT_PASS;
+  void *lvl = global_object("level");
+  if (lvl == nullptr || g_resolve_handle == nullptr ||
+      g_dummy_visible == nullptr)
+    return WMTK_ACT_PASS;
+  const uint32_t dg = ctx->edi;
+  const uint32_t world = resolve_handle(lvl, as_handle_ptr(dg + 0x28));
+  if (world == 0)
+    return WMTK_ACT_PASS;
+  uint32_t count = 0;
+  if (!read_u32(static_cast<uintptr_t>(world) + 0x164, count) || count < 2)
+    return WMTK_ACT_PASS;
+  if (count > 4)
+    count = 4;
+  uint32_t state = 0;
+  if (!read_u32(static_cast<uintptr_t>(gen) + 0x3c, state))
+    return WMTK_ACT_PASS;
+  uint32_t pos = 0;
+  if (state == 1) {
+    pos = gen + 0x8;
+  } else if (state == 2) {
+    const uint32_t v1 = resolve_handle(lvl, as_handle_ptr(gen + 0x34));
+    if (v1 == 0)
+      return WMTK_ACT_PASS;
+    const uint32_t v2 = resolve_handle(lvl, as_handle_ptr(v1 + 0x54));
+    if (v2 == 0)
+      return WMTK_ACT_PASS;
+    uint32_t node = 0;
+    if (!read_u32(static_cast<uintptr_t>(v2) + 0x78, node) || node == 0)
+      return WMTK_ACT_PASS;
+    pos = node + 0x30;
+  } else {
+    return WMTK_ACT_PASS;
+  }
+  const uint32_t frame = ctx->orig_esp;
+  const uint32_t shelf = frame + 0x28;
+  float dummy_out = 0.0f;
+  const uint32_t out_ptr =
+      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&dummy_out));
+  if ((g_dummy_visible(reinterpret_cast<void *>(static_cast<uintptr_t>(gen)),
+                       pos, shelf, out_ptr) &
+       0xff) != 0)
+    return WMTK_ACT_PASS;
+  for (uint32_t i = 1; i < count; ++i) {
+    CamVisData cd{};
+    if (!cam_vis_for_slot(lvl, world, static_cast<int>(i), cd))
+      continue;
+    const uint32_t data_ptr =
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cd));
+    if ((g_dummy_visible(reinterpret_cast<void *>(static_cast<uintptr_t>(gen)),
+                         pos, data_ptr, out_ptr) &
+         0xff) == 0)
+      continue;
+    write_u32(frame + 0x28, cd.cam);
+    write_f32(frame + 0x2c, cd.dir[0]);
+    write_f32(frame + 0x30, cd.dir[1]);
+    write_f32(frame + 0x34, cd.dir[2]);
+    break;
+  }
+  return WMTK_ACT_PASS;
+}
+
 int cam_clear_unsetup(WmtkHookCtx *ctx) {
   auto *panel = state_block("p2panel", 64);
   if (panel == nullptr)
     return WMTK_ACT_PASS;
-  const uint8_t param = static_cast<uint8_t>(wmtk_ctx_arg(ctx, 0));
-  if (param != 0 && panel[kPanelActive] == 0)
+  auto *own = owner_block();
+  if (own == nullptr)
     return WMTK_ACT_PASS;
-  if (g_nb == nullptr || g_nb() < 2)
-    return WMTK_ACT_PASS;
-  panel[kPanelActive] = 0;
-  const uint32_t want = panel[kPanelWant] <= 3 ? panel[kPanelWant] : 0;
-  const uint32_t cam = camobj_of(want);
-  if (cam != 0) {
-    write_u32(cam + 0xd4, 0xd);
-    write_u32(cam + 0xd8, 0);
-    write_u8(cam + 0xdc, 0);
-    write_u32(cam + 0x4e0, 0);
-    write_u32(cam + 0x4e4, 0);
-    write_u32(cam + 0x4ec, 0);
-    for (int i = 0; i < 25; ++i)
-      write_u32(cam + 0xe0 + i * 4, 0);
+  uint8_t *entry = owner_entry_by_tpl(own, ctx->ecx);
+  if (entry == nullptr) {
+    uint32_t vol = 0;
+    if (read_u32(static_cast<uintptr_t>(ctx->ecx) + 0x1c, vol))
+      entry = owner_entry_by_vol(own, vol);
   }
+  if (entry == nullptr || entry[kOwnerActive] == 0)
+    return WMTK_ACT_PASS;
+  entry[kOwnerActive] = 0;
+  if (g_nb != nullptr && g_nb() >= 2) {
+    const uint32_t want = clamp3(entry[kOwnerOwner]);
+    const uint32_t cam = camobj_of(want);
+    if (cam != 0) {
+      write_u32(cam + 0xd4, 0xd);
+      write_u32(cam + 0xd8, 0);
+      write_u8(cam + 0xdc, 0);
+      write_u32(cam + 0x4e0, 0);
+      write_u32(cam + 0x4e4, 0);
+      write_u32(cam + 0x4ec, 0);
+      for (int i = 0; i < 25; ++i)
+        write_u32(cam + 0xe0 + i * 4, 0);
+    }
+  }
+  owner_refresh_global(own, panel);
   return WMTK_ACT_PASS;
 }
 
@@ -363,15 +657,22 @@ void init_runtime() {
       reinterpret_cast<NbFn>(g_api->resolve_va("ScriptManager_G::GetNbPlayer"));
   g_resolve_handle =
       reinterpret_cast<ResolveHandleFn>(g_api->resolve_va("resolve_handle"));
+  g_get_camera_node =
+      reinterpret_cast<GetCameraNodeFn>(runtime_of_pref(0x40ae90));
+  g_dummy_visible =
+      reinterpret_cast<DummyGenVisibleFn>(runtime_of_pref(0x74a470));
   if (g_exe_base == 0 || g_gmp == nullptr || g_nb == nullptr ||
-      g_resolve_handle == nullptr)
+      g_resolve_handle == nullptr || g_get_camera_node == nullptr ||
+      g_dummy_visible == nullptr)
     log_warn(
         "wmtk.coop: failed to resolve core addresses (base=0x%X gmp=0x%X "
-        "nb=0x%X getptr=0x%X)",
+        "nb=0x%X getptr=0x%X camnode=0x%X dgvis=0x%X)",
         static_cast<unsigned>(g_exe_base),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_gmp)),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_nb)),
-        static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_resolve_handle)));
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_resolve_handle)),
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_get_camera_node)),
+        static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_dummy_visible)));
 }
 
 void register_handlers() {
@@ -388,8 +689,35 @@ void register_handlers() {
   g_gwants = resolve_sorted(kGwantsPref, std::size(kGwantsPref));
   g_lsaves = resolve_sorted(kLSavesPref, std::size(kLSavesPref));
   g_rtcs = resolve_sorted(kRtcsPref, std::size(kRtcsPref));
+  g_gmp_rules.clear();
+  auto add_rule = [](uint32_t pref, OwnerReg reg, bool by_vol = false) {
+    g_gmp_rules.push_back({runtime_of_pref(pref), reg, by_vol});
+  };
+  add_rule(0x6d6aa1, OwnerReg::Esi);
+  add_rule(0x6d9a16, OwnerReg::Esi);
+  add_rule(0x6d9a8b, OwnerReg::EsiMinus54, true);
+  add_rule(0x6e3628, OwnerReg::Tls);
+  add_rule(0x6e38d0, OwnerReg::Esi);
+  add_rule(0x6e3a65, OwnerReg::Ebx);
+  add_rule(0x6e3aef, OwnerReg::Tls);
+  add_rule(0x6e3b05, OwnerReg::Tls);
+  add_rule(0x6e3b3f, OwnerReg::Tls);
+  add_rule(0x6e7db0, OwnerReg::EsiMinus3dc);
+  add_rule(0x6eb4e1, OwnerReg::Esi);
+  add_rule(0x6ebf62, OwnerReg::Ebx);
+  add_rule(0x6ec021, OwnerReg::Edi);
+  add_rule(0x6ec8c1, OwnerReg::Esi);
+  add_rule(0x6ed347, OwnerReg::Esi);
+  add_rule(0x6ed996, OwnerReg::Edi);
+  add_rule(0x6f08c7, OwnerReg::Esi);
+  add_rule(0x6f1a07, OwnerReg::Esi);
+  add_rule(0x6f1a7e, OwnerReg::Tls);
+  add_rule(0x6fee23, OwnerReg::Esi);
+  add_rule(0x7003a4, OwnerReg::Esi);
+  add_rule(0x700c07, OwnerReg::Esi);
   g_leveltrans_ret = runtime_of_pref(0x6c51c1);
   g_api->register_c("gmp_bind", &gmp_bind);
+  g_api->register_c("p2_tpl_capture", &p2_tpl_capture);
   g_api->register_c("rtc_cap36", &rtc_cap36);
   g_api->register_c("rtc_cap38", &rtc_cap38);
   g_api->register_c("rtc_cap6380", &rtc_cap6380);
@@ -398,6 +726,7 @@ void register_handlers() {
   g_api->register_c("rtc_end_head", &rtc_end_head);
   g_api->register_c("rtc_end_ret", &rtc_end_ret);
   g_api->register_c("cam_clear_unsetup", &cam_clear_unsetup);
+  g_api->register_c("dummygen_vis", &dummygen_vis);
 }
 
 } // namespace

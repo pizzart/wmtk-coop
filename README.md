@@ -1,7 +1,8 @@
 # wmtk-coop
 
-WALL-E local split-screen co-op mod for
-[wmtk](../wmtk) (WALL-E Modding ToolKit).
+Local split-screen co-op mod for [wmtk](https://github.com/pizzart/wmtk).
+
+Also acts as a template for other mods.
 
 This repository holds the co-op-specific Lua mods and the external mod DLL
 that registers the mixin C handlers used by `patches.lua`.
@@ -17,8 +18,7 @@ src/
     lua/                folder mod files (_META.lua, init.lua, *.lua)
   coop/                 co-op mod
     cpp/
-      patches_mixin.cpp mixin.inject_c C handlers (gmp_bind, rtc captures,
-                        cam_clear_unsetup, ...)
+      patches_mixin.cpp mixin.inject_c C handlers
     lua/
       _META.lua         metadata (dlls = { "coop.dll" })
       init.lua          entry: loads local modules, returns _wmtk.hooks + exports
@@ -27,15 +27,16 @@ src/
       asm.lua           asm.build byte builder
       dbg.lua           debug/inspection helpers
   zzrtcprobe.lua        temporary RTC diagnostic probe
-external/wmtk/          git submodule (wmtk core: public headers + generated
-                        wmtk.d.lua for LuaLS)
+external/wmtk/          gitignored wmtk checkout (public headers + generated
+                        wmtk.d.lua for LuaLS); CMake fetches/updates it from git
+                        at configure time, or uses sibling ../wmtk locally
 cmake/                  MinGW / widberg LLVM toolchains
 ```
 
 Add a mod by creating `src/<name>/cpp` and/or `src/<name>/lua`; the folder
 name is the DLL and game mod folder name.
 
-## Building (Linux MinGW cross-compile)
+## Building
 
 Requires `i686-w64-mingw32-gcc/g++`, CMake, Ninja and Git.
 
@@ -47,8 +48,7 @@ cmake --build build-mingw
 # produces build-mingw/coop.dll
 ```
 
-CI / Windows native builds use the same `cmake/widberg-toolchain.cmake` as
-wmtk (clang-cl + lld-link).
+CI / Windows native builds use the same toolchain as wmtk/fmtk (clang-cl + lld-link).
 
 ## Deploying
 
@@ -65,3 +65,7 @@ Set `WMTK_GAME_DIR` in the environment or in `.env` next to `deploy.sh`
 wmtk core loads `_META.dlls` for each folder mod before running `init.lua`,
 so the C handlers registered by `coop.dll` are ready when `patches.lua`
 installs its mixin hooks.
+
+## Bugs / improvements
+
+Refer to [TODO.md](TODO.md)
