@@ -1,19 +1,6 @@
 -- coop.lua - WALL-E local split-screen co-op
---
--- Loaded from mods/ by the toolkit. Everything here runs on the thin wmtk.*
--- primitives exposed by the DLL
---   wmtk.exec(cmd)         run a command (routes to exec_tsc/exec_console)
---   wmtk.exec_tsc(cmd)     gameplay TSC interpreter only (InterpCommand)
---   wmtk.exec_console(cmd) console interpreter only (PushCommand)
---   wmtk.world.get_current()          active level name (MENU in the menu)
---   wmtk.mem.read_*/write_*                   raw memory access
---   wmtk.g.*()                                current global object pointers
---   _wmtk.hooks.on_init/on_frame(dt)/on_imgui  lifecycle callbacks
---
--- Engine crash patches live in patches.lua (returned as `patches`)
--- Toggle the overlay with ~ (tilde). The "wmtk Co-op" panel (drawn via
--- wmtk.ui in init.lua on_imgui) calls coop.start()/coop.stop()
--- Co-op API is returned from this module: coop.start/stop/status/teleport
+-- Exposes the coop module: start/stop/status/teleport and ImGui panel.
+-- Engine crash patches live in patches.lua; debug helpers in dbg.lua.
 
 const log = wmtk.log.info
 const warn = wmtk.log.warn
@@ -40,28 +27,9 @@ const PERSONAS = {
 
 const current_world = wmtk.world.get_current
 const exec = wmtk.exec
+const is_rtc_playing = || -> wmtk.call(wmtk.fns.RtcScriptAgent_G.IsPlayingRtc) != 0
 
--- ---------------------------------------------------------------------------
--- per-level fix table
---
--- Story missions are not IsMultiPlayerMission(), so RTC/cutscene/checkpoint
--- logic assumes a single player. Fill these in per level as issues are found
--- Each hook receives (world_name) and runs every frame while state=="active"
--- ---------------------------------------------------------------------------
-
-const level_fixes = {
-	-- TU_EARTH = {
-	--     on_enter = function(world) ... end
-	--     on_mission_end = function(world) ... end,  -- RTC/mission-end assumes P1 only
-	-- }
-}
-
--- PlayLevelMulti does not start loading until dialog menus are
--- closed: close visible menu windows through the engine's normal
--- state transition and wait for the close animation/state to finish
--- (engine queues the load itself while an RTC plays, so no kill/wait
--- is needed - and a KillRTC'd RTC leaves the load crashing in template
--- teardown)
+-- PlayLevelMulti needs menu dialogs closed to load
 local function prepare_level_load()
 	for _ = 1, 40 do
 		if wmtk.menu_dialog_count() == 0 then
@@ -73,12 +41,10 @@ local function prepare_level_load()
 	wmtk.thread.wait(0.1)
 end
 
--- PlayLevel/PlayLevelMulti queues the load but the engine hangs if any RTC
--- is still active (the load starts from the RTC update path); wait for
--- all running RTCs to finish before issuing the command.
+-- Level load hangs if an RTC is still active
 local function wait_rtc_finished()
 	for _ = 1, 1200 do
-		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") == 0 then
+		if !is_rtc_playing() then
 			return true
 		end
 		wmtk.thread.wait(0.05)
@@ -87,14 +53,11 @@ local function wait_rtc_finished()
 	return false
 end
 
--- After PlayLevelMulti, wait for the level to finish loading, the intro RTC
--- to finish and the dialog it leaves behind to close before continuing
--- (SetSPLIT/teleport during load or with that dialog left open stalls the
--- transition and the players never reach the level).
+-- Wait for level load, intro RTC and post-load dialog before continuing
 local function wait_mp_loaded(want_players)
 	wmtk.thread.wait(0.5)
 	local loaded = false
-	for i = 1, 1200 do
+	for _ = 1, 1200 do
 		if wmtk.menu_dialog_count() > 0 then
 			wmtk.close_menu_dialogs()
 		end
@@ -109,15 +72,12 @@ local function wait_mp_loaded(want_players)
 		warn("wmtk: coop: level load wait timed out")
 		return false
 	end
-	-- finish the level intro RTC (it may start right after the load)
-	if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") != 0 then
+	if is_rtc_playing() then
 		wait_rtc_finished()
 	end
-	-- its end opens a dialog a moment later; close it and stay quiet once
-	-- no RTC is running and no dialog is visible for one second
 	local quiet = 0
-	for i = 1, 400 do
-		if wmtk.call("RtcScriptAgent_G::IsPlayingRtc") != 0 then
+	for _ = 1, 400 do
+		if is_rtc_playing() then
 			wait_rtc_finished()
 			quiet = 0
 		end
@@ -137,15 +97,15 @@ local function wait_mp_loaded(want_players)
 end
 
 function coop.start()
-	const w = current_world()
-	const chars = {}
+	const world = current_world()
+	const characters = {}
 	for i, idx in ipairs(S.char_ids) do
-		chars[i] = PERSONAS[idx]
+		characters[i] = PERSONAS[idx]
 	end
 
-	const parts = { "PlayLevelMulti", w }
-	for _, c in ipairs(chars) do
-		parts[#parts + 1] = c
+	const parts = { "PlayLevelMulti", world }
+	for _, character in ipairs(characters) do
+		parts[#parts + 1] = character
 	end
 	const cmd = table.concat(parts, " ")
 
@@ -153,9 +113,9 @@ function coop.start()
 		wait_rtc_finished()
 		prepare_level_load()
 		wait_rtc_finished()
-		-- load "chapter" instead of just "level"
-		const flag = wmtk.exe_base() + 0x4c05ff -- VA 0x8c05ff - 0x400000
-		wmtk.mem.write_u8(flag, 1)
+		-- load chapter instead of bare level
+		const auto_chapter = wmtk.addr(wmtk.vars.g.g_autoChapterMode)
+		wmtk.mem.write_u8(auto_chapter, 1)
 
 		exec(cmd)
 		wait_mp_loaded(S.player_count_setup)
@@ -175,56 +135,37 @@ function coop.start()
 end
 
 function coop.stop()
-	const w = current_world()
-	if w then
+	const world = current_world()
+	if world then
 		wmtk.thread.defer(function()
 			prepare_level_load()
 			wait_rtc_finished()
-			wmtk.exec_console(string.format("SwitchGameToMono %s", w))
+			wmtk.exec_console(string.format("SwitchGameToMono %s", world))
 			log("wmtk: co-op disabled")
 		end)
 	end
 end
 
--- Teleport through the game's own teleport request (does not rubber-band)
--- Enables dat_8d07ac ("ActiveTeleport"), queues agent+0xd70 = 1 and the
--- destination at agent+0xd74/d78/d7c; the engine's PlayerMove_G::vfunc_13
--- applies it on the next move update via Creatures_G::DoTeleportTo (hard SetTransform)
---   coop.teleport(x, y, z)                     -> all active players
---   coop.teleport(x, y, z, slot)               -> one player (0-based slot)
---   coop.teleport(x, y, z, slot, true)         -> ... and set the
---                                                  respawn point there
--- set_spawn defaults to false: the pawn's spawn/checkpoint transform
--- (pawn+0xfc/+0x108) is snapshotted by the C++ binding and restored once the
--- engine consumed the request, so respawning stays where it was
--- Returns the number of players queued (-1 on failure)
+-- Teleport through the game's own teleport request (no rubber-band).
+-- Saves/restores spawn unless set_spawn; returns queued count (-1 on fail).
 function coop.teleport(x, y, z, slot, set_spawn)
 	const s = slot ? tonumber(slot) : nil
-	const done = wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn ? true : false)
-	return done
+	return wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn ? true : false)
 end
 
+-- Teleport another player slot to p_to_get's position
 function coop.teleport_from_to(p_to_tp, p_to_get)
 	const x, y, z = wmtk.get_position(p_to_get)
 	if x == nil || y == nil || z == nil then
 		return
 	end
-
-	const done = wmtk.teleport(x, y, z, p_to_tp, false)
-	return done
+	return wmtk.teleport(x, y, z, p_to_tp, false)
 end
-
--- Debug/inspection helpers (tp_status, players, debug_player, scans, dumps
--- hexdump, poke_*) live in src/dbg.lua as dbg.*
 
 function coop.status()
-	const w = current_world() ?? "?"
-	return string.format("wmtk: players=%d world=%s", S.player_count_setup, w)
+	const world = current_world() ?? "?"
+	return string.format("wmtk: players=%d world=%s", S.player_count_setup, world)
 end
-
--- ---------------------------------------------------------------------------
--- ImGui panel - drawn through the wmtk.ui bindings every frame
--- ---------------------------------------------------------------------------
 
 function coop.on_imgui()
 	if !wmtk.overlay_open() then

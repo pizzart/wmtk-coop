@@ -1,28 +1,55 @@
--- dbg.lua - WALL-E debug / inspection helpers
---
--- Moved out of coop.lua. Everything here is read-mostly introspection for
--- console use (player chains, teleport state, memory scans, dumps); the
--- `poke_*` helpers write memory and are kept for experiments
---
--- Namespace: dbg.*   (e.g. dbg.tp_status(0), dbg.players())
--- Player slots are 0-based everywhere (slot 0 = first player)
--- wmtk.debug_player (C++) is the underlying primitive used throughout
+-- dbg.lua - WALL-E debug/inspection helpers (console use)
+-- Player slots are 0-based; poke_* helpers write memory.
 
 const dbg = {}
 
--- Dump the state of the engine teleport path (for troubleshooting)
---   dat_8d07ac   ActiveTeleport gate (must be 1 while vfunc_13 runs)
---   agent+0xd70  pending flag on the move agent (1 = request not yet consumed)
---   agent+0xd74..0xd7c  requested x,y,z
---   agent+0xd74 mirror (dat_8f4968) = engine's "current position"
+-- Manual IEEE754 decoders (LuaJIT lacks string.unpack)
+const f32_at = |s, i| -> do
+	const b1, b2, b3, b4 = s:byte(i, i + 3)
+	const sign = (b4 & 128) != 0 ? -1 : 1
+	const exp = ((b4 & 127) << 1) | (b3 >> 7)
+	const man = ((b3 & 127) << 16) | (b2 << 8) | b1
+	if exp == 255 then
+		return 0 / 0
+	end
+	if exp == 0 then
+		return sign * man * 2 ^ -149
+	end
+	return sign * (man + 8_388_608) * 2 ^ (exp - 150)
+end
+
+const f64_at = |s, i| -> do
+	const sign = (s:byte(i + 7) & 128) != 0 ? -1 : 1
+	const exp = ((s:byte(i + 7) & 127) << 4) | (s:byte(i + 6) >> 4)
+	if exp == 0 then
+		return sign * 0
+	end
+	if exp == 2047 then
+		return 0 / 0
+	end
+	local man = 0
+	for k = 0, 5 do
+		man = man * 256 + s:byte(i + k)
+	end
+	man += (s:byte(i + 6) & 15) * 2 ^ 48
+	return sign * man * 2 ^ (exp - 1075)
+end
+
+const u32_at = |s, i| -> do
+	const b1, b2, b3, b4 = s:byte(i, i + 3)
+	return b1 + b2 * 256 + b3 * 65_536 + b4 * 16_777_216
+end
+
+const ptr_candidate = |v| -> v >= 0x0100_0000 && v < 0x7FFF_0000 && (v & 3) == 0
+
+-- Dump engine teleport path state (g_activeTeleport, agent request/mirror)
 function dbg.tp_status(slot)
-	const base = wmtk.exe_base()
 	const d = wmtk.debug_player(tonumber(slot) ?? 0)
 	if !d.ok then
 		return "tp_status: chain resolution failed"
 	end
 	const agent = d.agent
-	const active = wmtk.mem.read_u8(base + (0x8d07ac - 0x400000))
+	const active = wmtk.mem.read_u8(wmtk.addr(wmtk.vars.g.g_activeTeleport))
 	const pending = wmtk.mem.read_u8(agent + 0xd70)
 	const tx = wmtk.mem.read_f32(agent + 0xd74)
 	const ty = wmtk.mem.read_f32(agent + 0xd78)
@@ -51,8 +78,7 @@ function dbg.tp_status(slot)
 	)
 end
 
--- List every player slot the engine reports, with the resolved agent and its
--- current world position. Handy to verify per-slot addressing in multiplayer
+-- List player slots with resolved agent and world position
 function dbg.players()
 	const n = wmtk.player_count()
 	const lines = { string.format("players=%d", n) }
@@ -76,8 +102,7 @@ function dbg.players()
 	return table.concat(lines, "\n")
 end
 
--- Dump the player object chain + candidate position fields for a slot
--- (0-based, default slot 0). For finding the real transform offset
+-- Dump player object chain and candidate position fields
 function dbg.debug_player(slot)
 	const d = wmtk.debug_player(tonumber(slot) ?? 0)
 	if !d.ok then
@@ -100,9 +125,7 @@ function dbg.debug_player(slot)
 	)
 end
 
--- Scan memory regions for a run of three floats near (x, y, z)
---   dbg.scan_pos(x, y, z, {addr, ...}, size)
--- Returns a list of "addr+off: x y z" strings for manual inspection
+-- Scan regions for float3 near (x,y,z); returns "addr+off: x y z" lines
 function dbg.scan_pos(x, y, z, addrs, size)
 	const tol = 4.0
 	size = size ?? 0x8000
@@ -124,10 +147,7 @@ function dbg.scan_pos(x, y, z, addrs, size)
 	return out
 end
 
--- Pointer-chasing scan: BFS from each root object through plausible heap
--- pointers, scanning every visited region for a float3 near (x,y,z)
---   dbg.scan_tree(x, y, z, {addr,...}, depth, size)
--- Capped at ~400 visited nodes; read_bytes failures are skipped
+-- BFS pointer-chasing scan for float3 near (x,y,z), capped at ~400 nodes
 function dbg.scan_tree(x, y, z, roots, depth, size)
 	depth = depth ?? 2
 	size = size ?? 0x4000
@@ -161,13 +181,7 @@ function dbg.scan_tree(x, y, z, roots, depth, size)
 			const n = math.floor(math.min(#s, size) / 4)
 			for j = 0, n - 1 do
 				const v = u[j]
-				if
-					v >= 0x0100_0000
-					&& v < 0x7FFF_0000
-					&& (v & 3) == 0
-					&& !seen[v]
-					&& #queue < 4000
-				then
+				if ptr_candidate(v) && !seen[v] && #queue < 4000 then
 					seen[v] = true
 					queue[#queue + 1] = { addr = v, d = d + 1 }
 				end
@@ -177,7 +191,7 @@ function dbg.scan_tree(x, y, z, roots, depth, size)
 	return out
 end
 
--- Persistent scan storage in the Lua registry (survives console env quirks)
+-- Persistent scan storage in the Lua registry
 local function scan_slot(tag)
 	const r = debug.getregistry()
 	const k = "wmtk_scan_" .. tostring(tag)
@@ -187,8 +201,7 @@ local function scan_slot(tag)
 	return r[k]
 end
 
--- Step 1: full-process scan at (x,y,z); stores result under `tag`
---   dbg.scan_save("a", 263, 155, 279)
+-- Full-process scan at (x,y,z), stored under tag
 function dbg.scan_save(tag, x, y, z, tol)
 	const s = scan_slot(tag)
 	s.f32 = wmtk.mem.scan_f32(x, y, z, tol)
@@ -196,9 +209,7 @@ function dbg.scan_save(tag, x, y, z, tol)
 	return s.f32.count, s.f64.count
 end
 
--- Step 2: after moving to (x,y,z), returns addresses from the saved scan
--- that now hold the new coords (f32 and f64 candidates)
---   dbg.scan_verify("a", newx, newy, newz)
+-- Check saved scan against new coords; returns f32/f64 survivors
 function dbg.scan_verify(tag, x, y, z, tol)
 	tol = tol ?? 1.0
 	const s = scan_slot(tag)
@@ -220,9 +231,7 @@ function dbg.scan_verify(tag, x, y, z, tol)
 	return r32, r64
 end
 
--- One-shot verify + report: checks saved scan `tag` against (x,y,z), then
--- returns a string listing surviving addresses with offsets from each
--- player-chain object.   dbg.hunt("a", x, y, z[, tol])
+-- Verify saved scan and report survivors with player-chain offsets
 function dbg.hunt(tag, x, y, z, tol)
 	tol = tol ?? 1.0
 	const a32, a64 = dbg.scan_verify(tag, x, y, z, tol)
@@ -247,10 +256,7 @@ function dbg.hunt(tag, x, y, z, tol)
 	return table.concat(lines, "\n")
 end
 
--- Write (x,y,z) as f32 into every address from a saved scan tag
--- Experiment: if the player stays put afterwards, the authoritative
--- transform was among the candidates
---   dbg.poke_all("b", x, y, z)
+-- Write (x,y,z) f32 into every address from a saved scan tag
 function dbg.poke_all(tag, x, y, z)
 	const s = scan_slot(tag)
 	local n = 0
@@ -262,9 +268,7 @@ function dbg.poke_all(tag, x, y, z)
 	return n
 end
 
--- Write (x,y,z) f32 to every known live position field on agent/p4a8/node
--- If the player stays after this, bisect the field list to find the
--- authoritative one.   dbg.poke_fields(x, y, z)
+-- Write (x,y,z) f32 to known position fields on agent/p4a8/node
 function dbg.poke_fields(x, y, z)
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -301,31 +305,13 @@ function dbg.poke_fields(x, y, z)
 	return n
 end
 
--- Write (x,y,z) f32 to every position record inside P_WALLE's resolved
--- components (InGamePlayer_G, IT_Dyn_WallE_G, IT_Dyn_Eve_G
--- IT_DynCube_WallE_G). Scans each component for triples near the CURRENT
--- pos first, then overwrites those offsets. If the player stays after
--- this, the authoritative transform lives in a component
---   dbg.poke_components(x, y, z)
+-- Write (x,y,z) f32 to matching triples in P_WALLE component handles
 function dbg.poke_components(x, y, z)
 	const d = wmtk.debug_player(0)
 	if !d.ok || !d.auth then
 		return "chain failed"
 	end
 	const cx, cy, cz = d.auth[1], d.auth[2], d.auth[3]
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
 	const out = {}
 	for _, off in ipairs({ 0xf8, 0x144, 0x148, 0x14c }) do
 		const h = wmtk.mem.read_u32(d.pawn + off)
@@ -335,7 +321,7 @@ function dbg.poke_components(x, y, z)
 			local n, first = 0, nil
 			if s then
 				for j = 1, #s - 11, 4 do
-					const a, b, c = f32(s, j), f32(s, j + 4), f32(s, j + 8)
+					const a, b, c = f32_at(s, j), f32_at(s, j + 4), f32_at(s, j + 8)
 					if math.abs(a - cx) < 1.5 && math.abs(b - cy) < 1.5 && math.abs(c - cz) < 1.5 then
 						if
 							wmtk.mem.write_f32(obj + j - 1, x)
@@ -356,8 +342,7 @@ function dbg.poke_components(x, y, z)
 	return table.concat(out, "\n")
 end
 
--- Dump floats across agent+0x140..0x1c0 and the position-cache triples
---   dbg.agent_dump()
+-- Dump agent+0x140..0x1c0 floats and position-cache triples
 function dbg.agent_dump()
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -380,8 +365,7 @@ function dbg.agent_dump()
 	return table.concat(out, "\n")
 end
 
--- Dump floats across the pawn object's +0xf0..0x130 region - Player_G::SetLastCheckPointPosAndRot
--- stores a position vec4 at +0x108 and a vec3 at +0xfc
+-- Dump pawn +0xf0..0x130 floats (spawn pos/rot fields)
 function dbg.pawn_dump()
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -394,8 +378,7 @@ function dbg.pawn_dump()
 	return table.concat(out, "\n")
 end
 
--- Scan one object for float3s near the CURRENT auth position (exact coords
--- tight tol).   dbg.obj_find(size)  -> string of "obj+off: x y z" hits
+-- Scan object chain for float3 near current auth position
 function dbg.obj_find(size)
 	size = size ?? 0x4000
 	const d = wmtk.debug_player(0)
@@ -403,35 +386,6 @@ function dbg.obj_find(size)
 		return "chain failed"
 	end
 	const x, y, z = d.auth[1], d.auth[2], d.auth[3]
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
-	const f64 = |s, i| -> do
-		const sign = (s:byte(i + 7) & 128) != 0 ? -1 : 1
-		const exp = ((s:byte(i + 7) & 127) << 4) | (s:byte(i + 6) >> 4)
-		if exp == 0 then
-			return sign * 0
-		end
-		if exp == 2047 then
-			return 0 / 0
-		end
-		local man = 0
-		for k = 0, 5 do
-			man = man * 256 + s:byte(i + k)
-		end
-		man += (s:byte(i + 6) & 15) * 2 ^ 48
-		return sign * man * 2 ^ (exp - 1075)
-	end
 	const out = {}
 	const roots = {
 		player = d.world,
@@ -449,11 +403,11 @@ function dbg.obj_find(size)
 		const s = wmtk.mem.read_bytes(base, size)
 		if s && #s >= 24 then
 			for i = 1, #s - 23, 4 do
-				const a, b, c = f32(s, i), f32(s, i + 4), f32(s, i + 8)
+				const a, b, c = f32_at(s, i), f32_at(s, i + 4), f32_at(s, i + 8)
 				if math.abs(a - x) < 1.5 && math.abs(b - y) < 1.5 && math.abs(c - z) < 1.5 then
 					out[#out + 1] = string.format("%s+0x%X: %.2f %.2f %.2f", name, i - 1, a, b, c)
 				end
-				const da, db, dc = f64(s, i), f64(s, i + 8), f64(s, i + 16)
+				const da, db, dc = f64_at(s, i), f64_at(s, i + 8), f64_at(s, i + 16)
 				if math.abs(da - x) < 1.5 && math.abs(db - y) < 1.5 && math.abs(dc - z) < 1.5 then
 					out[#out + 1] = string.format("%s+0x%X(d): %.2f %.2f %.2f", name, i - 1, da, db, dc)
 				end
@@ -466,42 +420,26 @@ function dbg.obj_find(size)
 	return table.concat(out, "\n")
 end
 
--- Deep scan: treat every plausible pointer in agent+0x400..0x800 as a
--- sub-object, scan 8KB of each for the current pos float3
---   dbg.deep_find()
+-- Deep scan plausible pointers in agent+0x400..0x800 for current pos
 function dbg.deep_find()
 	const d = wmtk.debug_player(0)
 	if !d.ok || !d.auth then
 		return "chain failed"
 	end
 	const x, y, z = d.auth[1], d.auth[2], d.auth[3]
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
 	const out, seen = {}, {}
 	const hdr = wmtk.mem.read_bytes(d.agent + 0x400, 0x400)
 	if !hdr then
 		return "agent read failed"
 	end
 	for i = 1, #hdr - 3, 4 do
-		const b1, b2, b3, b4 = hdr:byte(i, i + 3)
-		const v = b1 + b2 * 256 + b3 * 65_536 + b4 * 16_777_216
-		if v >= 0x0100_0000 && v < 0x7FFF_0000 && (v & 3) == 0 && !seen[v] then
+		const v = u32_at(hdr, i)
+		if ptr_candidate(v) && !seen[v] then
 			seen[v] = true
 			const s = wmtk.mem.read_bytes(v, 0x2000)
 			if s && #s >= 12 then
 				for j = 1, #s - 11, 4 do
-					const a, b, c = f32(s, j), f32(s, j + 4), f32(s, j + 8)
+					const a, b, c = f32_at(s, j), f32_at(s, j + 4), f32_at(s, j + 8)
 					if math.abs(a - x) < 1.0 && math.abs(b - y) < 1.0 && math.abs(c - z) < 1.0 then
 						out[#out + 1] =
 							string.format("agent+0x%X -> %d+0x%X: %.2f %.2f %.2f", 0x400 + i - 1, v, j - 1, a, b, c)
@@ -516,30 +454,13 @@ function dbg.deep_find()
 	return table.concat(out, "\n")
 end
 
--- Generalized deep scan: chase every plausible pointer in
--- base+start..base+start+len as a sub-object, scan 8KB of each (and one
--- more level via ptrs in the first 0x400 of each hit object) for the
--- current pos float3
---   dbg.deep_find2(base, start, len)
+-- Chase pointers from base+start..+len two levels for current pos
 function dbg.deep_find2(base, start, len)
 	const d = wmtk.debug_player(0)
 	if !d.ok || !d.auth then
 		return "chain failed"
 	end
 	const x, y, z = d.auth[1], d.auth[2], d.auth[3]
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
 	const out, seen = {}, {}
 	local budget = 3000
 	local function scan_obj(v, tag, depth)
@@ -553,7 +474,7 @@ function dbg.deep_find2(base, start, len)
 			return
 		end
 		for j = 1, #s - 11, 4 do
-			const a, b, c = f32(s, j), f32(s, j + 4), f32(s, j + 8)
+			const a, b, c = f32_at(s, j), f32_at(s, j + 4), f32_at(s, j + 8)
 			if math.abs(a - x) < 1.0 && math.abs(b - y) < 1.0 && math.abs(c - z) < 1.0 then
 				out[#out + 1] = string.format("%s+0x%X: %.2f %.2f %.2f", tag, j - 1, a, b, c)
 			end
@@ -562,9 +483,8 @@ function dbg.deep_find2(base, start, len)
 			const hdr = wmtk.mem.read_bytes(v, 0x400)
 			if hdr then
 				for i = 1, #hdr - 3, 4 do
-					const b1, b2, b3, b4 = hdr:byte(i, i + 3)
-					const p = b1 + b2 * 256 + b3 * 65_536 + b4 * 16_777_216
-					if p >= 0x0100_0000 && p < 0x7FFF_0000 && (p & 3) == 0 then
+					const p = u32_at(hdr, i)
+					if ptr_candidate(p) then
 						scan_obj(p, tag .. "->" .. string.format("%X", p), depth + 1)
 					end
 				end
@@ -576,9 +496,8 @@ function dbg.deep_find2(base, start, len)
 		return "read failed"
 	end
 	for i = 1, #hdr - 3, 4 do
-		const b1, b2, b3, b4 = hdr:byte(i, i + 3)
-		const p = b1 + b2 * 256 + b3 * 65_536 + b4 * 16_777_216
-		if p >= 0x0100_0000 && p < 0x7FFF_0000 && (p & 3) == 0 then
+		const p = u32_at(hdr, i)
+		if ptr_candidate(p) then
 			scan_obj(p, string.format("%X+0x%X", base, start + i - 1), 1)
 		end
 	end
@@ -588,8 +507,7 @@ function dbg.deep_find2(base, start, len)
 	return table.concat(out, "\n")
 end
 
--- Resolve a P_WALLE component handle and deep-scan it (2 levels)
---   dbg.deep_find_comp(0x144)
+-- Resolve a P_WALLE component handle and deep-scan it
 function dbg.deep_find_comp(off)
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -603,7 +521,7 @@ function dbg.deep_find_comp(off)
 	return dbg.deep_find2(obj, 0, 0x1000)
 end
 
--- Print vtable pointers (first dword) of interesting objects for class ID
+-- Print vtable pointers of player objects
 function dbg.vtables()
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -622,27 +540,13 @@ function dbg.vtables()
 	return table.concat(out, "\n")
 end
 
--- Resolve P_WALLE's component handles (+0xf8/+0x144/+0x148/+0x14c) and
--- scan each component for the current position; prints vtables too
+-- Resolve P_WALLE component handles and scan for current position
 function dbg.pwalle_components()
 	const d = wmtk.debug_player(0)
 	if !d.ok || !d.auth then
 		return "chain failed"
 	end
 	const x, y, z = d.auth[1], d.auth[2], d.auth[3]
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
 	const out = {}
 	-- Only offsets verified as handle fields in P_WALLE::vfunc_9's decompile
 	-- resolve_handle crashes on arbitrary dwords
@@ -655,7 +559,7 @@ function dbg.pwalle_components()
 				const s = wmtk.mem.read_bytes(obj, 0x8000)
 				if s then
 					for j = 1, #s - 11, 4 do
-						const a, b, c = f32(s, j), f32(s, j + 4), f32(s, j + 8)
+						const a, b, c = f32_at(s, j), f32_at(s, j + 4), f32_at(s, j + 8)
 						if math.abs(a - x) < 1.0 && math.abs(b - y) < 1.0 && math.abs(c - z) < 1.0 then
 							line ..= string.format("  HIT+0x%X", j - 1)
 						end
@@ -668,8 +572,7 @@ function dbg.pwalle_components()
 	return table.concat(out, "\n")
 end
 
--- Dump first n vtable entries (function VAs) of an object/address
---   dbg.vt_entries(addr_or_obj, n)
+-- Dump first n vtable entries of object/address key
 function dbg.vt_entries(obj, n)
 	n = n ?? 12
 	if type(obj) == "string" then
@@ -685,11 +588,7 @@ function dbg.vt_entries(obj, n)
 	return table.concat(out, "\n")
 end
 
--- Snapshot agent+p4a8 float fields into the registry; diff_agent reports
--- which offsets changed (physics state candidates: pos, vel, timers)
---   dbg.snap_agent("s")   -- while standing still
---   ... move
---   dbg.diff_agent("s")   -- returns changed offsets with old->new
+-- Snapshot agent+p4a8; diff_agent reports changed float offsets
 function dbg.snap_agent(tag)
 	const d = wmtk.debug_player(0)
 	if !d.ok then
@@ -721,19 +620,6 @@ function dbg.diff_agent(tag, tol)
 	if !snap then
 		return "no snapshot"
 	end
-	const f32 = |s, i| -> do
-		const b1, b2, b3, b4 = s:byte(i, i + 3)
-		const sign = (b4 & 128) != 0 ? -1 : 1
-		const exp = ((b4 & 127) << 1) | (b3 >> 7)
-		const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-		if exp == 255 then
-			return 0 / 0
-		end
-		if exp == 0 then
-			return sign * man * 2 ^ -149
-		end
-		return sign * (man + 8_388_608) * 2 ^ (exp - 150)
-	end
 	const out = {}
 	for _, base in ipairs({ d.agent, d.p4a8 }) do
 		const old = snap[base]
@@ -741,7 +627,7 @@ function dbg.diff_agent(tag, tol)
 		if old && s then
 			const name = base == d.agent ? "agent" : "p4a8"
 			for i = 1, math.min(#old, #s) - 3, 4 do
-				const a, b = f32(old, i), f32(s, i)
+				const a, b = f32_at(old, i), f32_at(s, i)
 				if a == a && b == b && math.abs(a - b) > tol && math.abs(a) < 1e6 && math.abs(b) < 1e6 then
 					out[#out + 1] = string.format("%s+0x%X: %.3f -> %.3f", name, i - 1, a, b)
 				end
@@ -754,8 +640,7 @@ function dbg.diff_agent(tag, tol)
 	return table.concat(out, "\n")
 end
 
--- Hexdump + float interpretation around an address
---   dbg.hexdump(addr[, n])  -> string
+-- Hexdump with float interpretation around addr
 function dbg.hexdump(addr, n)
 	n = n ?? 64
 	const s = wmtk.mem.read_bytes(addr, n)
@@ -773,19 +658,13 @@ function dbg.hexdump(addr, n)
 		-- floats at this row's start (if aligned enough)
 		const f = {}
 		for k = i, math.min(i + 11, #s - 3), 4 do
-			const b1, b2, b3, b4 =
-				string.byte(s, k), string.byte(s, k + 1), string.byte(s, k + 2), string.byte(s, k + 3)
-			const sign = (b4 & 128) != 0 ? -1 : 1
-			const exp = ((b4 & 127) << 1) | (b3 >> 7)
-			const man = ((b3 & 127) << 16) | (b2 << 8) | b1
-			if exp == 0 && man == 0 then
+			const value = f32_at(s, k)
+			if value == 0 then
 				f[#f + 1] = "0"
-			elseif exp == 255 then
+			elseif value != value then
 				f[#f + 1] = "nan"
-			elseif exp == 0 then
-				f[#f + 1] = string.format("%.2f", sign * man * 2 ^ -149)
 			else
-				f[#f + 1] = string.format("%.2f", sign * (man + 8_388_608) * 2 ^ (exp - 150))
+				f[#f + 1] = string.format("%.2f", value)
 			end
 		end
 		lines[#lines + 1] = string.format(

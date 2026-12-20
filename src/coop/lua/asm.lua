@@ -1,19 +1,7 @@
--- asm.lua - asm.build byte builder on top of the C++ asm encoders
--- (src/patch_asm.cpp registers the global asm table)
---
--- Usage:
---   local b = asm.build(cave_addr)
---   b:mov_abs("ecx", gd)      -- position-independent encoders pass through
---   b:call(getptr)            -- numeric target = absolute VA
---   b:jz("done")              -- string target = label, resolved at build
---   b:label("done")
---   b:jmp(back)
---   local code = b:build()
---
--- Relative branches and calls take either a number (absolute VA, encoded
--- immediately) or a string label (placeholder bytes, rel32 patched by
--- build()). Labels may be defined anywhere, including past the final jmp.
--- build() asserts on unknown labels.
+-- asm.lua - asm.build byte builder on top of C++ asm encoders
+-- Usage: b = asm.build(at); b:mov_abs("ecx", gd); b:jz("done"); ...
+-- Numeric branches/targets are absolute VAs; string targets are labels
+-- resolved by b:build().
 
 const A = asm
 

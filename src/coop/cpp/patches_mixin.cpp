@@ -1,11 +1,8 @@
 // patches_mixin.cpp - C handlers for mixin.inject_c calls in patches.lua
-// Built as the external wmtk-coop mod DLL (mods/coop/coop.dll), loaded by
-// wmtk core before the mod init.lua via _META.dlls. One handler rewrites
-// GetMainPlayer's slot argument by caller return address, replacing ~20
-// hand-built cave binds:
-//   p2panels binds      -> panel want/saved (slot42 activator)
-//   leveltransition     -> entering pawn index (edi=&handle at head)
-//   rtctransition binds -> RTC activator index while valid, else 0
+// Built as mods/coop/coop.dll; loaded before init.lua via _META.dlls.
+// gmp_bind rewrites GetMainPlayer slot by caller return address for
+// p2panels/leveltransition/rtctransition; other handlers cover RTC
+// capture/latch, panel camera cleanup and enemy visibility.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -37,16 +34,17 @@ namespace {
 
 const WmtkApi *g_api = nullptr;
 uintptr_t g_exe_base = 0;
+uintptr_t g_camera_slot34 = 0;
 constexpr uintptr_t kPreferredBase = 0x400000;
 
 // RTC state block offsets (state_block("rtc", 256), shared with patches.lua)
 constexpr int kRtcIdx = 0;
 constexpr int kRtcValid = 1;
-// Pending capture for the next RTC Start (captures during a running RTC arm
-// the following RTC without changing the active attribution)
+constexpr int kRtcLocked = 3;
+constexpr int kRtcRecDone = 75;
 constexpr int kRtcPendIdx = 200;
 constexpr int kRtcPendValid = 201;
-constexpr int kRtcPendSite = 202;
+constexpr int kRtcScriptedPtr = 204;
 
 // Shared panel state block offsets (state_block("p2panel", 64))
 constexpr int kPanelWant = 0;
@@ -64,6 +62,26 @@ constexpr int kOwnerSaved = 9;
 constexpr int kOwnerActive = 10;
 constexpr int kOwnerSeq = 12;
 
+// Enemy target cache (state_block("enemytgt", 10240))
+constexpr size_t kEnemyTgtBlockSize = 10240;
+constexpr int kEnemyTgtSlots = 256;
+constexpr int kEnemyTgtStride = 40;
+constexpr int kEnemyCtxMax = 16;
+
+struct EnemyTargetEntry {
+  uint32_t agent;
+  uint32_t pawn;
+  uint32_t slot;
+  uint32_t seq;
+  float pos[3];
+  float score;
+  uint32_t reserved0;
+  uint32_t reserved1;
+};
+
+static_assert(sizeof(EnemyTargetEntry) == kEnemyTgtStride,
+              "enemy target entry size mismatch");
+
 enum class OwnerReg { None, Esi, EsiMinus3dc, EsiMinus54, Ebx, Edi, Tls };
 
 struct GmpRule {
@@ -73,9 +91,15 @@ struct GmpRule {
 };
 
 thread_local uint32_t g_tpl_capture = 0;
+thread_local uint32_t g_enemy_stack[kEnemyCtxMax] = {};
+thread_local int g_enemy_depth = 0;
+thread_local bool g_enemy_selecting = false;
 
 typedef uint32_t (*GmpFn)(void *, int) WMTK_COOP_THISCALL;
 typedef uint32_t (*NbFn)();
+typedef uint32_t (*IsDeadFn)(void *, int) WMTK_COOP_THISCALL;
+typedef void (*FacingFn)(void *, float *) WMTK_COOP_THISCALL;
+typedef void (*FastPtrsFn)(void *) WMTK_COOP_THISCALL;
 typedef uint32_t ResolveHandleImpl(void *, const uint32_t *) WMTK_COOP_THISCALL;
 using ResolveHandleFn = ResolveHandleImpl *;
 typedef uint32_t (*Slot34Fn)(void *, int) WMTK_COOP_THISCALL;
@@ -87,6 +111,9 @@ using DummyGenVisibleFn = DummyGenVisibleImpl *;
 
 GmpFn g_gmp = nullptr;
 NbFn g_nb = nullptr;
+IsDeadFn g_is_dead = nullptr;
+FacingFn g_facing = nullptr;
+FastPtrsFn g_fastptr = nullptr;
 ResolveHandleFn g_resolve_handle = nullptr;
 GetCameraNodeFn g_get_camera_node = nullptr;
 DummyGenVisibleFn g_dummy_visible = nullptr;
@@ -94,8 +121,10 @@ DummyGenVisibleFn g_dummy_visible = nullptr;
 std::vector<uintptr_t> g_gwants;
 std::vector<uintptr_t> g_lsaves;
 std::vector<uintptr_t> g_rtcs;
+std::vector<uintptr_t> g_enemy_gmp;
 std::vector<GmpRule> g_gmp_rules;
 uintptr_t g_leveltrans_ret = 0;
+uint32_t g_enemy_seq = 0;
 
 uintptr_t runtime_of_pref(uintptr_t pref) {
   if (g_exe_base == 0)
@@ -107,11 +136,6 @@ uint8_t *state_block(const char *name, size_t size) {
   if (g_api == nullptr || g_api->state_block == nullptr)
     return nullptr;
   return static_cast<uint8_t *>(g_api->state_block(name, size));
-}
-
-bool read_u8(uintptr_t addr, uint8_t &out) {
-  return g_api != nullptr && g_api->mem_read != nullptr &&
-         g_api->mem_read(addr, &out, sizeof(out)) != 0;
 }
 
 bool read_u32(uintptr_t addr, uint32_t &out) {
@@ -183,6 +207,7 @@ bool in_set(const std::vector<uintptr_t> &set, uintptr_t v) {
 
 int32_t clamp3(uint8_t v) { return v <= 3 ? v : 0; }
 
+// Owner table access + panel global owner refresh
 uint8_t *owner_block() {
   return static_cast<uint8_t *>(state_block("p2owner", kOwnerBlockSize));
 }
@@ -264,6 +289,269 @@ int p2_tpl_capture(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// --- enemy target selection
+EnemyTargetEntry *enemy_tgt_block() {
+  return reinterpret_cast<EnemyTargetEntry *>(
+      state_block("enemytgt", kEnemyTgtBlockSize));
+}
+
+EnemyTargetEntry *enemy_tgt_find(uint32_t agent, bool create) {
+  auto *blk = enemy_tgt_block();
+  if (blk == nullptr || agent == 0)
+    return nullptr;
+  EnemyTargetEntry *empty = nullptr;
+  EnemyTargetEntry *oldest = nullptr;
+  for (int i = 0; i < kEnemyTgtSlots; ++i) {
+    EnemyTargetEntry *e = blk + i;
+    if (e->agent == agent)
+      return e;
+    if (e->agent == 0 && empty == nullptr)
+      empty = e;
+    if (oldest == nullptr || e->seq < oldest->seq)
+      oldest = e;
+  }
+  if (!create)
+    return nullptr;
+  EnemyTargetEntry *e = empty != nullptr ? empty : oldest;
+  if (e == nullptr)
+    return nullptr;
+  std::memset(e, 0, sizeof(*e));
+  e->agent = agent;
+  e->slot = 0xffffffffu;
+  return e;
+}
+
+bool enemy_player_pos(uint32_t mid, float out[3]) {
+  if (mid == 0 || g_resolve_handle == nullptr)
+    return false;
+  void *hm = global_object("level");
+  if (hm == nullptr)
+    return false;
+  uint32_t entity = 0;
+  if (!read_u32(mid + 0x88, entity) || entity == 0) {
+    entity = resolve_handle(hm, as_handle_ptr(mid + 0x54));
+    if (entity == 0)
+      return false;
+  }
+  uint32_t node = 0;
+  if (!read_u32(entity + 0x78, node) || node == 0)
+    return false;
+  return read_f32(node + 0x30, out[0]) && read_f32(node + 0x34, out[1]) &&
+         read_f32(node + 0x38, out[2]);
+}
+
+bool enemy_agent_pos(uint32_t agent, float out[3]) {
+  uint32_t wrapper = 0;
+  if (!read_u32(agent + 0x4a8, wrapper) || wrapper == 0) {
+    if (g_fastptr != nullptr)
+      g_fastptr(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)));
+    if (!read_u32(agent + 0x4a8, wrapper) || wrapper == 0)
+      return read_f32(agent + 0x9e8, out[0]) &&
+             read_f32(agent + 0x9ec, out[1]) && read_f32(agent + 0x9f0, out[2]);
+  }
+  uint32_t node = 0;
+  if (!read_u32(wrapper + 0x78, node) || node == 0)
+    return read_f32(agent + 0x9e8, out[0]) && read_f32(agent + 0x9ec, out[1]) &&
+           read_f32(agent + 0x9f0, out[2]);
+  return read_f32(node + 0x30, out[0]) && read_f32(node + 0x34, out[1]) &&
+         read_f32(node + 0x38, out[2]);
+}
+
+bool enemy_rtc_slot(int slot) {
+  auto *rtc = state_block("rtc", 256);
+  return rtc != nullptr && rtc[kRtcValid] != 0 && rtc[kRtcLocked] != 0 &&
+         rtc[kRtcIdx] == slot;
+}
+
+bool enemy_player_valid(int slot, uint32_t &mid, float pos[3]) {
+  if (g_gmp == nullptr || g_is_dead == nullptr || slot < 0 || slot > 3)
+    return false;
+  if (enemy_rtc_slot(slot))
+    return false;
+  void *gd = global_object("game_data");
+  if (gd == nullptr)
+    return false;
+  mid = g_gmp(gd, slot);
+  if (mid == 0)
+    return false;
+  uint32_t gate = 0;
+  if (!read_u32(mid + 0x118, gate) || gate != 0)
+    return false;
+  if ((g_is_dead(gd, slot) & 0xff) != 0)
+    return false;
+  return enemy_player_pos(mid, pos);
+}
+
+int enemy_select_target(uint32_t agent, float out_pos[3]) {
+  EnemyTargetEntry *entry = enemy_tgt_find(agent, true);
+  if (entry == nullptr)
+    return -1;
+  if (g_nb == nullptr || g_nb() < 2) {
+    entry->slot = 0xffffffffu;
+    return -1;
+  }
+  if (g_enemy_selecting)
+    return entry->slot <= 3 ? static_cast<int>(entry->slot) : -1;
+  g_enemy_selecting = true;
+  struct SelectGuard {
+    bool &flag;
+    ~SelectGuard() { flag = false; }
+  } guard{g_enemy_selecting};
+
+  float epos[3] = {};
+  if (!enemy_agent_pos(agent, epos)) {
+    entry->slot = 0xffffffffu;
+    return -1;
+  }
+  float face[3] = {0.0f, 0.0f, 0.0f};
+  if (g_facing != nullptr)
+    g_facing(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)), face);
+  float flen =
+      std::sqrt(face[0] * face[0] + face[1] * face[1] + face[2] * face[2]);
+  if (flen > 1e-6f) {
+    face[0] /= flen;
+    face[1] /= flen;
+    face[2] /= flen;
+  } else {
+    flen = 0.0f;
+  }
+
+  struct Cand {
+    int slot;
+    float pos[3];
+    float score;
+  };
+  Cand cands[4];
+  int count = 0;
+  int nb = static_cast<int>(g_nb());
+  if (nb > 4)
+    nb = 4;
+  for (int slot = 0; slot < nb; ++slot) {
+    uint32_t mid = 0;
+    float ppos[3] = {};
+    if (!enemy_player_valid(slot, mid, ppos))
+      continue;
+    float dx = ppos[0] - epos[0];
+    float dy = ppos[1] - epos[1];
+    float dz = ppos[2] - epos[2];
+    float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 1e-4f)
+      dist = 1e-4f;
+    float front = flen > 0.0f
+                      ? (dx * face[0] + dy * face[1] + dz * face[2]) / dist
+                      : 0.0f;
+    if (front < 0.0f)
+      front = 0.0f;
+    if (front > 1.0f)
+      front = 1.0f;
+    cands[count].slot = slot;
+    cands[count].pos[0] = ppos[0];
+    cands[count].pos[1] = ppos[1];
+    cands[count].pos[2] = ppos[2];
+    cands[count].score = dist * (1.25f - 0.45f * front);
+    ++count;
+  }
+  if (count == 0) {
+    entry->slot = 0xffffffffu;
+    entry->seq = ++g_enemy_seq;
+    return -1;
+  }
+  int best = 0;
+  for (int i = 1; i < count; ++i)
+    if (cands[i].score < cands[best].score)
+      best = i;
+  int chosen = best;
+  if (entry->slot <= 3) {
+    for (int i = 0; i < count; ++i) {
+      if (static_cast<uint32_t>(cands[i].slot) == entry->slot) {
+        if (cands[i].score <= cands[best].score * 1.25f + 0.5f)
+          chosen = i;
+        break;
+      }
+    }
+  }
+  uint32_t pawn = 0;
+  read_u32(agent + 0x4a4, pawn);
+  entry->pawn = pawn;
+  entry->slot = static_cast<uint32_t>(cands[chosen].slot);
+  entry->pos[0] = cands[chosen].pos[0];
+  entry->pos[1] = cands[chosen].pos[1];
+  entry->pos[2] = cands[chosen].pos[2];
+  entry->score = cands[chosen].score;
+  entry->seq = ++g_enemy_seq;
+  if (out_pos != nullptr) {
+    out_pos[0] = entry->pos[0];
+    out_pos[1] = entry->pos[1];
+    out_pos[2] = entry->pos[2];
+  }
+  return cands[chosen].slot;
+}
+
+int enemy_get_slot(uint32_t agent) {
+  if (agent == 0 || g_nb == nullptr || g_nb() < 2)
+    return -1;
+  float pos[3] = {};
+  return enemy_select_target(agent, pos);
+}
+
+int enemy_ctx_enter(WmtkHookCtx *ctx) {
+  uint32_t agent = 0;
+  uint32_t thisp = ctx->ecx;
+  if (thisp >= 0x10000 && g_nb != nullptr && g_nb() >= 2) {
+    uint32_t pawn = 0;
+    uint32_t flags = 0;
+    if (read_u32(thisp + 0x4a4, pawn) && pawn != 0 &&
+        read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
+      agent = thisp;
+  }
+  if (g_enemy_depth < kEnemyCtxMax)
+    g_enemy_stack[g_enemy_depth] = agent;
+  ++g_enemy_depth;
+  return WMTK_ACT_PASS;
+}
+
+uint32_t enemy_top_agent() {
+  if (g_enemy_depth <= 0)
+    return 0;
+  int idx = g_enemy_depth - 1;
+  if (idx >= kEnemyCtxMax)
+    idx = kEnemyCtxMax - 1;
+  return g_enemy_stack[idx];
+}
+
+int enemy_ctx_leave(WmtkHookCtx *ctx) {
+  (void)ctx;
+  if (g_enemy_depth > 0)
+    --g_enemy_depth;
+  return WMTK_ACT_PASS;
+}
+
+int enemy_target_ptr(WmtkHookCtx *ctx, uint32_t jump_pref) {
+  if (g_nb == nullptr || g_nb() < 2)
+    return WMTK_ACT_PASS;
+  const uint32_t enemy = enemy_top_agent();
+  if (enemy == 0)
+    return WMTK_ACT_PASS;
+  const int slot = enemy_get_slot(enemy);
+  if (slot <= 0 || slot > 3)
+    return WMTK_ACT_PASS;
+  uint32_t array = 0;
+  if (ctx->eax == 0 || !read_u32(ctx->eax + 0x120, array) || array == 0)
+    return WMTK_ACT_PASS;
+  ctx->eax = array + static_cast<uint32_t>(slot) * 4;
+  ctx->action = WMTK_ACT_JUMP;
+  ctx->jump_target = static_cast<uint32_t>(runtime_of_pref(jump_pref));
+  return WMTK_ACT_PASS;
+}
+
+int enemy_target_ptr_626340(WmtkHookCtx *ctx) {
+  return enemy_target_ptr(ctx, 0x626377);
+}
+
+int enemy_target_ptr_6263e0(WmtkHookCtx *ctx) {
+  return enemy_target_ptr(ctx, 0x626479);
+}
+
 int gmp_bind(WmtkHookCtx *ctx) {
   const uintptr_t ra = ctx->return_addr;
   if (in_set(g_gwants, ra) || in_set(g_lsaves, ra)) {
@@ -336,17 +624,23 @@ int gmp_bind(WmtkHookCtx *ctx) {
     wmtk_ctx_set_arg(ctx, 0, slot);
     return WMTK_ACT_PASS;
   }
+  if (in_set(g_enemy_gmp, ra)) {
+    if (g_nb == nullptr || g_nb() < 2)
+      return WMTK_ACT_PASS;
+    uint32_t agent = enemy_top_agent();
+    if (agent == 0)
+      return WMTK_ACT_PASS;
+    const int slot = enemy_get_slot(agent);
+    if (slot >= 0 && slot <= 3)
+      wmtk_ctx_set_arg(ctx, 0, static_cast<uint32_t>(slot));
+    return WMTK_ACT_PASS;
+  }
   return WMTK_ACT_PASS;
 }
 
-// RTC capture: slot36/38/ev6380/inside entry hooks. These fire on the
-// volume/physics thread, so they must not enter Lua (old asm caves ran
-// inline on the calling thread). Resolves the entering pawn and stores
-// actidx/valid/armed into the rtc state block (offsets: idx0 valid1
-// ctr2 locked3 armed4 site5). slot36's vol+0x70 gate guards only the
-// original preload body; capture must record every player entry (second
-// player entering an already-fired volume still supplies attribution).
-int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
+// RTC capture entry hooks fire on the volume thread, so they only touch
+// the state block. Every player entry captures a pending slot for Start.
+int rtc_capture(WmtkHookCtx *ctx) {
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
@@ -364,83 +658,37 @@ int rtc_capture_impl(WmtkHookCtx *ctx, int kind, int site_id) {
     return WMTK_ACT_PASS;
   blk[kRtcPendIdx] = static_cast<uint8_t>(idx);
   blk[kRtcPendValid] = 1;
-  blk[kRtcPendSite] = static_cast<uint8_t>(site_id);
-  blk[2] = static_cast<uint8_t>(blk[2] + 1);
   return WMTK_ACT_PASS;
 }
 
-int rtc_cap36(WmtkHookCtx *ctx) { return rtc_capture_impl(ctx, 36, 1); }
-int rtc_cap38(WmtkHookCtx *ctx) { return rtc_capture_impl(ctx, 38, 2); }
-int rtc_cap6380(WmtkHookCtx *ctx) { return rtc_capture_impl(ctx, 6380, 3); }
-int rtc_capinside(WmtkHookCtx *ctx) { return rtc_capture_impl(ctx, 37, 4); }
-
-// RTC latch hooks as C handlers: EndRTC/Start can be reached from Lua
-// via KillRTC/exec inside a deferred coroutine - entering the main Lua
-// stack from there corrupts the coroutine. State writes only, no Lua
+// RTC Start latch: C handler because Start may run inside a Lua coroutine
 int rtc_start_latch(WmtkHookCtx *ctx) {
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
-  blk[3] = 1;
-  blk[76] = 0;
-  blk[7] = 0;
-  blk[75] = 0;
-  uint32_t idx = 0;
+  blk[kRtcLocked] = 1;
+  blk[kRtcRecDone] = 0;
   if (blk[kRtcPendValid] != 0 && blk[kRtcPendIdx] <= 3) {
     blk[kRtcIdx] = blk[kRtcPendIdx];
     blk[kRtcValid] = 1;
-    blk[5] = blk[kRtcPendSite];
-    idx = blk[kRtcIdx];
   } else {
     blk[kRtcValid] = 0;
   }
-  blk[4] = 0;
   blk[kRtcPendIdx] = 0;
   blk[kRtcPendValid] = 0;
-  blk[kRtcPendSite] = 0;
-  // stash RtcScripted_G pointer (agent+0x68 handle) for Lua on_frame; the
-  // viewport index (+0x20) is rewritten there after Start body initializes it
+  // stash RtcScripted_G pointer (agent+0x68 handle) for Lua on_frame
   uint32_t handle = 0;
   uint32_t scripted = 0;
   void *lvl = global_object("level");
   if (lvl != nullptr && g_resolve_handle != nullptr && ctx->ecx != 0 &&
       read_u32(ctx->ecx + 0x68, handle) && handle != 0)
     scripted = resolve_handle(lvl, &handle);
-  write_u32(reinterpret_cast<uintptr_t>(blk + 204), scripted);
+  write_u32(reinterpret_cast<uintptr_t>(blk) + kRtcScriptedPtr, scripted);
   return WMTK_ACT_PASS;
 }
 
-int rtc_end_head(WmtkHookCtx *ctx) {
-  (void)ctx;
-  auto *blk = state_block("rtc", 256);
-  if (blk == nullptr)
-    return WMTK_ACT_PASS;
-  blk[3] = 0;
-  blk[76] = 1;
-  blk[4] = 0;
-  blk[7] = 0;
-  blk[75] = 0;
-  return WMTK_ACT_PASS;
-}
-
-int rtc_end_ret(WmtkHookCtx *ctx) {
-  (void)ctx;
-  auto *blk = state_block("rtc", 256);
-  if (blk == nullptr)
-    return WMTK_ACT_PASS;
-  blk[1] = 0;
-  blk[3] = 0;
-  blk[4] = 0;
-  blk[76] = 0;
-  blk[7] = 0;
-  blk[75] = 0;
-  return WMTK_ACT_PASS;
-}
-
-// basev31 (UnSetUpMission head): clear activator camobj fixed state at
-// template end. C handler because this fires per-template during level
-// unload - Lua callback latency there races teardown order and a
-// following template's ChangeState lands on a destroyed dialog
+// Clear activator camobj fixed state at template end via C handler (unload
+// timing makes a Lua callback race teardown order)
 uint32_t camobj_of(uint32_t idx) {
   void *gd = global_object("game_data");
   void *lvl = global_object("level");
@@ -469,7 +717,7 @@ uint32_t camobj_of(uint32_t idx) {
   if (!read_u32(user, vt) || vt != runtime_of_pref(0x7b3874))
     return 0;
   uint32_t fn = 0;
-  if (!read_u32(vt + 0x88, fn) || fn != runtime_of_pref(0x401210))
+  if (!read_u32(vt + 0x88, fn) || fn != g_camera_slot34)
     return 0;
   const uint32_t field = reinterpret_cast<Slot34Fn>(static_cast<uintptr_t>(fn))(
       reinterpret_cast<void *>(static_cast<uintptr_t>(user)), -1);
@@ -478,12 +726,8 @@ uint32_t camobj_of(uint32_t idx) {
   return resolve_handle(lvl, as_handle_ptr(field));
 }
 
-// dummygen: DummyGenerator_G::vfunc_13 (0x749e70) builds enemy
-// generator visibility data from cameraAgentHandles[0] only. Hook loop
-// head 0x749ff6 (mov edx,[edi+0x30]; mov esi,[edx+ebp*4]) and, when
-// camera 0 cannot see the generator, try the remaining player cameras.
-// On any hit write that camera's {Camera_Z*, dir} into vfunc_13 frame
-// locals esp+0x28..0x34; the original sub_74a470 call then accepts it
+// dummygen: DummyGenerator_G::vfunc_13 builds enemy visibility from camera 0;
+// when camera 0 cannot see the generator, try the other player cameras
 struct CamVisData {
   uint32_t cam;
   float dir[3];
@@ -502,7 +746,7 @@ bool cam_vis_for_slot(void *lvl, uint32_t world, int idx, CamVisData &out) {
   if (!read_u32(agent, vt) || vt != runtime_of_pref(0x7b3874))
     return false;
   uint32_t fn = 0;
-  if (!read_u32(vt + 0x88, fn) || fn != runtime_of_pref(0x401210))
+  if (!read_u32(vt + 0x88, fn) || fn != g_camera_slot34)
     return false;
   const uint32_t cam = resolve_handle(lvl, as_handle_ptr(agent + 0x60));
   if (cam == 0 || g_get_camera_node == nullptr)
@@ -648,30 +892,38 @@ int cam_clear_unsetup(WmtkHookCtx *ctx) {
 }
 
 void init_runtime() {
-  const uintptr_t tsc = g_api->resolve_va("tsc_state");
-  if (tsc != 0)
-    g_exe_base = tsc - (0x92e738 - kPreferredBase);
+  g_exe_base = g_api->exe_base != nullptr
+                   ? static_cast<uintptr_t>(g_api->exe_base())
+                   : 0;
   g_gmp = reinterpret_cast<GmpFn>(
       g_api->resolve_va("ScriptManager_G::GetMainPlayer"));
   g_nb =
       reinterpret_cast<NbFn>(g_api->resolve_va("ScriptManager_G::GetNbPlayer"));
   g_resolve_handle =
       reinterpret_cast<ResolveHandleFn>(g_api->resolve_va("resolve_handle"));
-  g_get_camera_node =
-      reinterpret_cast<GetCameraNodeFn>(runtime_of_pref(0x40ae90));
+  g_get_camera_node = reinterpret_cast<GetCameraNodeFn>(
+      g_api->resolve_va("CameraEngine_Z::GetCameraNode"));
+  g_camera_slot34 = g_api->resolve_va("CameraAgent_G::Init");
   g_dummy_visible =
       reinterpret_cast<DummyGenVisibleFn>(runtime_of_pref(0x74a470));
+  g_is_dead = reinterpret_cast<IsDeadFn>(
+      g_api->resolve_va("ScriptManager_G::IsPlayerDead"));
+  g_facing = reinterpret_cast<FacingFn>(
+      g_api->resolve_va("CreaturesMove_G::GetFacingDirection"));
+  g_fastptr = reinterpret_cast<FastPtrsFn>(
+      g_api->resolve_va("CreaturesMove_G::UpdateFastPtrs"));
   if (g_exe_base == 0 || g_gmp == nullptr || g_nb == nullptr ||
       g_resolve_handle == nullptr || g_get_camera_node == nullptr ||
-      g_dummy_visible == nullptr)
+      g_camera_slot34 == 0 || g_dummy_visible == nullptr)
     log_warn(
         "wmtk.coop: failed to resolve core addresses (base=0x%X gmp=0x%X "
-        "nb=0x%X getptr=0x%X camnode=0x%X dgvis=0x%X)",
+        "nb=0x%X getptr=0x%X camnode=0x%X slot34=0x%X dgvis=0x%X)",
         static_cast<unsigned>(g_exe_base),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_gmp)),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_nb)),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_resolve_handle)),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_get_camera_node)),
+        static_cast<unsigned>(g_camera_slot34),
         static_cast<unsigned>(reinterpret_cast<uintptr_t>(g_dummy_visible)));
 }
 
@@ -686,9 +938,21 @@ void register_handlers() {
       0x694ca7, 0x695ad6, 0x696c8a, 0x696e91, 0x6999f0, 0x699a2c, 0x699b91,
       0x69b5e7, 0x69b649, 0x69b6a7, 0x69c981, 0x69c9a4, 0x69d4a2, 0x69ec86,
   };
+  // call+5 return addresses of GetMainPlayer(0) sites in enemy AI
+  static constexpr uint32_t kEnemyGmpPref[] = {
+      0x5f770d, 0x5f83d7, 0x5f88ec, 0x5f8b1c, 0x5f926a, 0x5f93c2, 0x5f955a,
+      0x616341, 0x61652b, 0x616561, 0x6165a2, 0x616670, 0x6166c7, 0x61762c,
+      0x6180cc, 0x61830f, 0x619010, 0x6191a6, 0x61922d, 0x619597, 0x61a079,
+      0x61aaf0, 0x61abf4, 0x61ade4, 0x61af0c, 0x61b5fa, 0x61bab5, 0x61bc84,
+      0x61c27b, 0x61c5c7, 0x61cc73, 0x61ce7a, 0x61d0eb, 0x61d448, 0x61deb8,
+      0x61e1bd, 0x61f014, 0x61f863, 0x6202f3, 0x620390, 0x6205f8, 0x620a95,
+      0x620b82, 0x620c35, 0x6211c9, 0x621269, 0x6213ea, 0x621d4c, 0x6224cb,
+      0x622c19, 0x622d38, 0x623c31,
+  };
   g_gwants = resolve_sorted(kGwantsPref, std::size(kGwantsPref));
   g_lsaves = resolve_sorted(kLSavesPref, std::size(kLSavesPref));
   g_rtcs = resolve_sorted(kRtcsPref, std::size(kRtcsPref));
+  g_enemy_gmp = resolve_sorted(kEnemyGmpPref, std::size(kEnemyGmpPref));
   g_gmp_rules.clear();
   auto add_rule = [](uint32_t pref, OwnerReg reg, bool by_vol = false) {
     g_gmp_rules.push_back({runtime_of_pref(pref), reg, by_vol});
@@ -718,15 +982,17 @@ void register_handlers() {
   g_leveltrans_ret = runtime_of_pref(0x6c51c1);
   g_api->register_c("gmp_bind", &gmp_bind);
   g_api->register_c("p2_tpl_capture", &p2_tpl_capture);
-  g_api->register_c("rtc_cap36", &rtc_cap36);
-  g_api->register_c("rtc_cap38", &rtc_cap38);
-  g_api->register_c("rtc_cap6380", &rtc_cap6380);
-  g_api->register_c("rtc_capinside", &rtc_capinside);
+  g_api->register_c("rtc_cap36", &rtc_capture);
+  g_api->register_c("rtc_cap38", &rtc_capture);
+  g_api->register_c("rtc_cap6380", &rtc_capture);
+  g_api->register_c("rtc_capinside", &rtc_capture);
   g_api->register_c("rtc_start_latch", &rtc_start_latch);
-  g_api->register_c("rtc_end_head", &rtc_end_head);
-  g_api->register_c("rtc_end_ret", &rtc_end_ret);
   g_api->register_c("cam_clear_unsetup", &cam_clear_unsetup);
   g_api->register_c("dummygen_vis", &dummygen_vis);
+  g_api->register_c("enemy_ctx_enter", &enemy_ctx_enter);
+  g_api->register_c("enemy_ctx_leave", &enemy_ctx_leave);
+  g_api->register_c("enemy_target_ptr_626340", &enemy_target_ptr_626340);
+  g_api->register_c("enemy_target_ptr_6263e0", &enemy_target_ptr_6263e0);
 }
 
 } // namespace
