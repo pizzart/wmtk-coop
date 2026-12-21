@@ -80,16 +80,18 @@ local function wait_mp_loaded(want_players)
 		if is_rtc_playing() then
 			wait_rtc_finished()
 			quiet = 0
+    else
+    quiet += 1
+    if quiet >= 20 then
+      return true
+    end
 		end
-		if wmtk.menu_dialog_count() > 0 then
-			wmtk.close_menu_dialogs()
-			quiet = 0
-		else
-			quiet += 1
-			if quiet >= 20 then
-				return true
-			end
-		end
+
+		-- if wmtk.menu_dialog_count() > 0 then
+		-- 	wmtk.close_menu_dialogs()
+		-- 	quiet = 0
+		-- else
+		-- end
 		wmtk.thread.wait(0.05)
 	end
 	warn("wmtk: coop: post-load wait timed out")

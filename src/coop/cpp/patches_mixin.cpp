@@ -62,6 +62,20 @@ constexpr int kOwnerSaved = 9;
 constexpr int kOwnerActive = 10;
 constexpr int kOwnerSeq = 12;
 
+// Charm music state (state_block("charm", 64))
+constexpr size_t kCharmBlockSize = 64;
+struct CharmState {
+  uint32_t world;
+  uint8_t owner_p1;
+  uint8_t participating[4];
+  uint8_t shown[4];
+  uint8_t pad[3];
+  uint32_t seq_next;
+  uint32_t slot_seq[4];
+  uint32_t slot_agent[4];
+};
+static_assert(sizeof(CharmState) == 52, "charm state size mismatch");
+
 // Enemy target cache (state_block("enemytgt", 10240))
 constexpr size_t kEnemyTgtBlockSize = 10240;
 constexpr int kEnemyTgtSlots = 256;
@@ -108,6 +122,15 @@ using GetCameraNodeFn = GetCameraNodeImpl *;
 typedef uint32_t DummyGenVisibleImpl(void *, uint32_t, uint32_t,
                                      uint32_t) WMTK_COOP_THISCALL;
 using DummyGenVisibleFn = DummyGenVisibleImpl *;
+typedef uint32_t (*MusicGetFn)(void *) WMTK_COOP_THISCALL;
+typedef uint32_t (*IsMusicActiveFn)(void *) WMTK_COOP_THISCALL;
+typedef uint32_t (*GetMusicIdFn)(void *, int) WMTK_COOP_THISCALL;
+typedef void (*DialogWindowFn)(void *) WMTK_COOP_THISCALL;
+typedef void *(*MapItemCtorFn)(void *, const float *, uint32_t,
+                               uint32_t)WMTK_COOP_THISCALL;
+typedef void (*MapItemVecFn)(void *, const float *) WMTK_COOP_THISCALL;
+typedef void (*MapDrawFn)(void *, void *, uint32_t,
+                          uint32_t) WMTK_COOP_THISCALL;
 
 GmpFn g_gmp = nullptr;
 NbFn g_nb = nullptr;
@@ -117,6 +140,13 @@ FastPtrsFn g_fastptr = nullptr;
 ResolveHandleFn g_resolve_handle = nullptr;
 GetCameraNodeFn g_get_camera_node = nullptr;
 DummyGenVisibleFn g_dummy_visible = nullptr;
+GetMusicIdFn g_get_music_id = nullptr;
+IsMusicActiveFn g_is_music_active = nullptr;
+DialogWindowFn g_show_window = nullptr;
+DialogWindowFn g_hide_window = nullptr;
+MapItemCtorFn g_map_item_ctor = nullptr;
+MapItemVecFn g_map_item_setvec = nullptr;
+MapDrawFn g_map_draw = nullptr;
 
 std::vector<uintptr_t> g_gwants;
 std::vector<uintptr_t> g_lsaves;
@@ -807,6 +837,76 @@ bool cam_vis_for_slot(void *lvl, uint32_t world, int idx, CamVisData &out) {
   return true;
 }
 
+// --- minimap other-player markers
+// Native sub_739740 draws only slot 0. Replicate its CItemWallE marker for
+// slots 1..nb-1 against the same map wrapper/animation args, then PASS so
+// native draws slot 0 too.
+struct MapItem {
+  uint32_t vtbl;
+  float color[4];
+  uint32_t tracked;
+  float fallback_pos[3];
+  uint32_t icon;
+  float scale;
+  uint32_t flag;
+  float facing[3];
+  uint32_t pad;
+};
+static_assert(sizeof(MapItem) == 0x40, "map item size mismatch");
+
+int minimap_other(WmtkHookCtx *ctx) {
+  const uint32_t wrapper = ctx->ecx;
+  if (wrapper == 0 || g_nb == nullptr || g_gmp == nullptr ||
+      g_resolve_handle == nullptr || g_facing == nullptr ||
+      g_map_item_ctor == nullptr || g_map_item_setvec == nullptr ||
+      g_map_draw == nullptr)
+    return WMTK_ACT_PASS;
+  const int nb = g_nb();
+  if (nb < 2)
+    return WMTK_ACT_PASS;
+  void *gd = global_object("game_data");
+  void *hm = global_object("level");
+  if (gd == nullptr || hm == nullptr)
+    return WMTK_ACT_PASS;
+  const uint32_t arg0 = wmtk_ctx_arg(ctx, 0);
+  const uint32_t arg1 = wmtk_ctx_arg(ctx, 1);
+  const int count = nb > 4 ? 4 : nb;
+  const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  for (int slot = 1; slot < count; ++slot) {
+    const uint32_t mid = g_gmp(gd, slot);
+    if (mid == 0)
+      continue;
+    const uint32_t igp = resolve_handle(hm, as_handle_ptr(mid + 0xf8));
+    if (igp == 0)
+      continue;
+    const uint32_t world = resolve_handle(hm, as_handle_ptr(igp + 0x1298));
+    if (world == 0)
+      continue;
+    uint32_t slot_arr = 0;
+    if (!read_u32(static_cast<uintptr_t>(world) + 0x128, slot_arr) ||
+        slot_arr == 0)
+      continue;
+    const uint32_t player = resolve_handle(
+        hm, as_handle_ptr(slot_arr + static_cast<uint32_t>(slot) * 4));
+    if (player == 0)
+      continue;
+    uint32_t move = 0;
+    if (!read_u32(static_cast<uintptr_t>(player) + 0x84, move) || move == 0)
+      continue;
+    float facing[3] = {0.0f, 0.0f, 0.0f};
+    g_facing(reinterpret_cast<void *>(static_cast<uintptr_t>(move)), facing);
+    const uint32_t tracked = resolve_handle(hm, as_handle_ptr(player + 0x54));
+    if (tracked == 0)
+      continue;
+    MapItem item{};
+    g_map_item_ctor(&item, white, tracked, 0x22);
+    g_map_item_setvec(&item, facing);
+    g_map_draw(&item, reinterpret_cast<void *>(static_cast<uintptr_t>(wrapper)),
+               arg0, arg1);
+  }
+  return WMTK_ACT_PASS;
+}
+
 int dummygen_vis(WmtkHookCtx *ctx) {
   uint32_t gens = 0;
   if (!read_u32(static_cast<uintptr_t>(ctx->edi) + 0x30, gens))
@@ -915,6 +1015,228 @@ int cam_clear_unsetup(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// --- charm music mode
+CharmState *charm_block() {
+  return reinterpret_cast<CharmState *>(state_block("charm", kCharmBlockSize));
+}
+
+int charm_owner(const CharmState *st) {
+  return st->owner_p1 != 0 ? static_cast<int>(st->owner_p1) - 1 : -1;
+}
+
+void charm_set_owner(CharmState *st, int slot) {
+  st->owner_p1 = slot >= 0 ? static_cast<uint8_t>(slot + 1) : 0;
+}
+
+int charm_slot(uint32_t agent) {
+  uint32_t pawn = 0;
+  uint32_t idx = 0;
+  if (!read_u32(static_cast<uintptr_t>(agent) + 0x4a4, pawn) || pawn == 0)
+    return -1;
+  if (!read_u32(static_cast<uintptr_t>(pawn) + 0x128, idx) || idx > 3)
+    return -1;
+  return static_cast<int>(idx);
+}
+
+CharmState *charm_prepare(uint32_t agent) {
+  auto *st = charm_block();
+  if (st == nullptr || g_nb == nullptr || g_resolve_handle == nullptr)
+    return nullptr;
+  void *gd = global_object("game_data");
+  void *hm = global_object("level");
+  if (gd == nullptr || hm == nullptr)
+    return nullptr;
+  uint32_t wh = 0;
+  if (!read_u32(reinterpret_cast<uintptr_t>(gd) + 0x4d4, wh))
+    return nullptr;
+  const uint32_t world = resolve_handle(hm, &wh);
+  if (st->world != world) {
+    std::memset(st, 0, sizeof(*st));
+    st->world = world;
+  }
+  if (world == 0)
+    return nullptr;
+  if (g_nb() < 2) {
+    std::memset(st, 0, sizeof(*st));
+    st->world = world;
+    return nullptr;
+  }
+  return st;
+}
+
+void charm_bind_agent(CharmState *st, int slot, uint32_t agent) {
+  if (st->slot_agent[slot] != 0 && st->slot_agent[slot] != agent) {
+    st->participating[slot] = 0;
+    st->shown[slot] = 0;
+    st->slot_seq[slot] = 0;
+    if (charm_owner(st) == slot)
+      charm_set_owner(st, -1);
+  }
+  st->slot_agent[slot] = agent;
+}
+
+uint32_t charm_music_get(uint32_t mgr) {
+  if (mgr == 0)
+    return 0;
+  uint32_t vt = 0;
+  uint32_t fn = 0;
+  if (!read_u32(static_cast<uintptr_t>(mgr), vt) || vt == 0 ||
+      !read_u32(static_cast<uintptr_t>(vt) + 0x40, fn) || fn == 0)
+    return 0;
+  return reinterpret_cast<MusicGetFn>(static_cast<uintptr_t>(fn))(
+      reinterpret_cast<void *>(static_cast<uintptr_t>(mgr)));
+}
+
+uint32_t charm_dialog12(int slot) {
+  if (slot < 0 || slot > 3 || g_gmp == nullptr || g_resolve_handle == nullptr)
+    return 0;
+  void *gd = global_object("game_data");
+  void *hm = global_object("level");
+  if (gd == nullptr || hm == nullptr)
+    return 0;
+  const uint32_t mid = g_gmp(gd, slot);
+  if (mid == 0)
+    return 0;
+  const uint32_t igp = resolve_handle(hm, as_handle_ptr(mid + 0xf8));
+  if (igp == 0)
+    return 0;
+  uint32_t arr = 0;
+  uint32_t dlg = 0;
+  if (!read_u32(static_cast<uintptr_t>(igp) + 0x9c, arr) || arr == 0 ||
+      !read_u32(static_cast<uintptr_t>(arr) + 0x12 * 4, dlg))
+    return 0;
+  return dlg;
+}
+
+void charm_hud_show(CharmState *st, int slot) {
+  if (slot < 0 || slot > 3)
+    return;
+  const uint32_t dlg = charm_dialog12(slot);
+  if (dlg != 0 && g_show_window != nullptr)
+    g_show_window(reinterpret_cast<void *>(static_cast<uintptr_t>(dlg)));
+  st->shown[slot] = 1;
+}
+
+void charm_hud_hide(CharmState *st, int slot) {
+  if (slot < 0 || slot > 3 || st == nullptr || st->shown[slot] == 0)
+    return;
+  const uint32_t dlg = charm_dialog12(slot);
+  if (dlg != 0 && g_hide_window != nullptr)
+    g_hide_window(reinterpret_cast<void *>(static_cast<uintptr_t>(dlg)));
+  st->shown[slot] = 0;
+}
+
+void charm_bump(CharmState *st, int slot) {
+  st->slot_seq[slot] = ++st->seq_next;
+}
+
+int charm_enter(WmtkHookCtx *ctx) {
+  const uint32_t agent = ctx->esi;
+  const uint32_t active = g_is_music_active != nullptr
+                              ? (g_is_music_active(reinterpret_cast<void *>(
+                                     static_cast<uintptr_t>(agent))) &
+                                 0xff)
+                              : 0;
+  ctx->eax = active;
+  const int slot = charm_slot(agent);
+  if (slot < 0)
+    return WMTK_ACT_PASS;
+  auto *st = charm_prepare(agent);
+  if (st == nullptr)
+    return WMTK_ACT_PASS;
+  charm_bind_agent(st, slot, agent);
+  if (active == 0) {
+    if (charm_music_get(ctx->edi) != 0) {
+      const int old = charm_owner(st);
+      if (old >= 0 && old != slot && st->shown[old] != 0)
+        charm_hud_hide(st, old);
+      charm_set_owner(st, slot);
+      charm_bump(st, slot);
+      st->participating[slot] = 1;
+      st->shown[slot] = 1;
+    }
+    return WMTK_ACT_PASS;
+  }
+  const int owner = charm_owner(st);
+  if (st->participating[slot] != 0) {
+    if (owner != slot) {
+      write_u8(static_cast<uintptr_t>(agent) + 0xdbc, 1);
+      ctx->action = WMTK_ACT_JUMP;
+      ctx->jump_target = static_cast<uint32_t>(runtime_of_pref(0x612d0d));
+    }
+    return WMTK_ACT_PASS;
+  }
+  if (owner == slot) {
+    st->participating[slot] = 1;
+    return WMTK_ACT_PASS;
+  }
+  if (owner >= 0 && st->shown[owner] != 0)
+    charm_hud_hide(st, owner);
+  charm_set_owner(st, slot);
+  charm_bump(st, slot);
+  st->participating[slot] = 1;
+  st->shown[slot] = 1;
+  write_f32(static_cast<uintptr_t>(agent) + 0xdb8, 0.0f);
+  ctx->action = WMTK_ACT_JUMP;
+  ctx->jump_target = static_cast<uint32_t>(runtime_of_pref(0x612aa4));
+  return WMTK_ACT_PASS;
+}
+
+int charm_exit(WmtkHookCtx *ctx) {
+  const uint32_t agent = ctx->esi;
+  const int slot = charm_slot(agent);
+  if (slot < 0)
+    return WMTK_ACT_PASS;
+  auto *st = charm_prepare(agent);
+  if (st == nullptr)
+    return WMTK_ACT_PASS;
+  charm_bind_agent(st, slot, agent);
+  st->participating[slot] = 0;
+  const int owner = charm_owner(st);
+  int other = -1;
+  for (int i = 0; i < 4; ++i) {
+    if (i == slot || st->participating[i] == 0)
+      continue;
+    if (other < 0 || st->slot_seq[i] >= st->slot_seq[other])
+      other = i;
+  }
+  if (other >= 0) {
+    if (owner == slot) {
+      charm_hud_hide(st, slot);
+      charm_set_owner(st, other);
+      charm_hud_show(st, other);
+    } else if (st->shown[slot] != 0) {
+      charm_hud_hide(st, slot);
+    }
+    ctx->action = WMTK_ACT_JUMP;
+    ctx->jump_target = static_cast<uint32_t>(runtime_of_pref(0x612d0d));
+    return WMTK_ACT_PASS;
+  }
+  if (owner != slot) {
+    if (st->shown[slot] != 0)
+      charm_hud_hide(st, slot);
+    ctx->action = WMTK_ACT_JUMP;
+    ctx->jump_target = static_cast<uint32_t>(runtime_of_pref(0x612d0d));
+    return WMTK_ACT_PASS;
+  }
+  const uint32_t cur = charm_music_get(ctx->edi);
+  uint32_t level0 = 0;
+  if (g_get_music_id != nullptr)
+    level0 = g_get_music_id(
+        reinterpret_cast<void *>(static_cast<uintptr_t>(st->world)), 0);
+  float timer = 0.0f;
+  read_f32(static_cast<uintptr_t>(agent) + 0xdb8, timer);
+  const bool restoring = cur != 0 && cur != level0 && timer > 1.5f;
+  if (restoring) {
+    st->shown[slot] = 0;
+    charm_set_owner(st, -1);
+  } else if (cur == 0 || cur == level0) {
+    charm_hud_hide(st, slot);
+    charm_set_owner(st, -1);
+  }
+  return WMTK_ACT_PASS;
+}
+
 void init_runtime() {
   g_exe_base = g_api->exe_base != nullptr
                    ? static_cast<uintptr_t>(g_api->exe_base())
@@ -936,9 +1258,22 @@ void init_runtime() {
       g_api->resolve_va("CreaturesMove_G::GetFacingDirection"));
   g_fastptr = reinterpret_cast<FastPtrsFn>(
       g_api->resolve_va("CreaturesMove_G::UpdateFastPtrs"));
+  g_get_music_id = reinterpret_cast<GetMusicIdFn>(
+      g_api->resolve_va("LevelData_G::GetMusicId"));
+  g_is_music_active = reinterpret_cast<IsMusicActiveFn>(
+      g_api->resolve_va("PlayerMove_G::IsMusicModeActive"));
+  g_show_window = reinterpret_cast<DialogWindowFn>(
+      g_api->resolve_va("DialogInGame_G::ShowWindow"));
+  g_hide_window = reinterpret_cast<DialogWindowFn>(
+      g_api->resolve_va("DialogInGame_G::HideWindow"));
+  g_map_item_ctor = reinterpret_cast<MapItemCtorFn>(runtime_of_pref(0x738f50));
+  g_map_item_setvec = reinterpret_cast<MapItemVecFn>(runtime_of_pref(0x738f80));
+  g_map_draw = reinterpret_cast<MapDrawFn>(runtime_of_pref(0x739530));
   if (g_exe_base == 0 || g_gmp == nullptr || g_nb == nullptr ||
       g_resolve_handle == nullptr || g_get_camera_node == nullptr ||
-      g_camera_slot34 == 0 || g_dummy_visible == nullptr)
+      g_camera_slot34 == 0 || g_dummy_visible == nullptr ||
+      g_get_music_id == nullptr || g_is_music_active == nullptr ||
+      g_show_window == nullptr || g_hide_window == nullptr)
     log_warn(
         "wmtk.coop: failed to resolve core addresses (base=0x%X gmp=0x%X "
         "nb=0x%X getptr=0x%X camnode=0x%X slot34=0x%X dgvis=0x%X)",
@@ -968,11 +1303,10 @@ void register_handlers() {
       0x616341, 0x61652b, 0x616561, 0x6165a2, 0x616670, 0x6166c7, 0x61762c,
       0x6180cc, 0x61830f, 0x619010, 0x6191a6, 0x61922d, 0x619597, 0x61a079,
       0x61a953, 0x61aaf0, 0x61abf4, 0x61ade4, 0x61af0c, 0x61b5fa, 0x61bab5,
-      0x61bc84,
-      0x61c27b, 0x61c5c7, 0x61cc73, 0x61ce7a, 0x61d0eb, 0x61d448, 0x61deb8,
-      0x61e1bd, 0x61f014, 0x61f863, 0x6202f3, 0x620390, 0x6205f8, 0x620a95,
-      0x620b82, 0x620c35, 0x6211c9, 0x621269, 0x6213ea, 0x621d4c, 0x6224cb,
-      0x622c19, 0x622d38, 0x623c31,
+      0x61bc84, 0x61c27b, 0x61c5c7, 0x61cc73, 0x61ce7a, 0x61d0eb, 0x61d448,
+      0x61deb8, 0x61e1bd, 0x61f014, 0x61f863, 0x6202f3, 0x620390, 0x6205f8,
+      0x620a95, 0x620b82, 0x620c35, 0x6211c9, 0x621269, 0x6213ea, 0x621d4c,
+      0x6224cb, 0x622c19, 0x622d38, 0x623c31,
   };
   g_gwants = resolve_sorted(kGwantsPref, std::size(kGwantsPref));
   g_lsaves = resolve_sorted(kLSavesPref, std::size(kLSavesPref));
@@ -1019,6 +1353,9 @@ void register_handlers() {
   g_api->register_c("enemy_state_ctx_enter", &enemy_state_ctx_enter);
   g_api->register_c("enemy_target_ptr_626340", &enemy_target_ptr_626340);
   g_api->register_c("enemy_target_ptr_6263e0", &enemy_target_ptr_6263e0);
+  g_api->register_c("charm_enter", &charm_enter);
+  g_api->register_c("charm_exit", &charm_exit);
+  g_api->register_c("minimap_other", &minimap_other);
 }
 
 } // namespace

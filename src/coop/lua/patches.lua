@@ -308,7 +308,7 @@ function M.sound()
 		mixin.inject(wmtk.fns.SoundManager_Z.vfunc_6, {
 			at = "addr", redirect = true,
 			addr = 0x135,
-			expect = "\x8B\x4C\x24\x0C\x8B\x96\x30\x01\x00\x00",
+			expect = "mov ecx, [esp + 0xc]; mov edx, [esi + 0x130]",
 			locals = {
 				sound_mgr = { reg = "esi", type = "ptr" },
 				lookup_arg = { reg = "ecx", type = "ptr" },
@@ -334,7 +334,7 @@ function M.camera()
 		mixin.inject(wmtk.fns.CameraStream_Z.vfunc_13, {
 			at = "addr", redirect = true,
 			addr = 0x0f1,
-			expect = "\x8B\x40\x78\x8B\x48\x30\x8B\x50\x34\x8B\x40\x38",
+			expect = "mov eax, [eax + 0x78]; mov ecx, [eax + 0x30]; mov edx, [eax + 0x34]; mov eax, [eax + 0x38]",
 			locals = {
 				target = { reg = "eax", type = "ptr" },
 				x = { reg = "ecx", type = "ptr" },
@@ -364,8 +364,23 @@ function M.dummygen()
 		mixin.inject_c(wmtk.fns.DummyGenerator_G.vfunc_13, {
 			at = "addr", redirect = true,
 			addr = 0x186,
-			expect = "\x8B\x57\x30\x8B\x34\xAA",
+			expect = "mov edx, [edi + 0x30]; mov esi, [edx + ebp*4]",
 		}, "dummygen_vis")
+	)
+end
+
+-- Minimap/full-map own marker: native draws slot 0 only; C handler also
+-- draws slots 1..nb-1 markers against the same map wrapper
+function M.minimap()
+	local OWN_MARKER_DRAW = 0x739740 -- minimap own-player marker draw
+	return ok(
+		"minimap",
+		mixin.inject_c(OWN_MARKER_DRAW, {
+			at = "head",
+			expect = "sub esp, 0x58; push esi; push edi; mov edi, ecx",
+			ret = "void",
+			stack_bytes = 8,
+		}, "minimap_other")
 	)
 end
 
@@ -379,7 +394,7 @@ function M.gameclip()
 		mixin.inject(GAMECLIP_ITER, {
 			at = "addr", redirect = true,
 			addr = 0x7d,
-			expect = "\x8B\x86\x30\x01\x00\x00",
+			expect = "mov eax, [esi + 0x130]",
 			locals = {
 				camera_user = { reg = "esi", type = "ptr" },
 				target = { reg = "eax", type = "ptr" },
@@ -408,7 +423,7 @@ function M.mission()
 		"mission",
 		mixin.inject(wmtk.fns.Dialog_LaserGauge.SetValue, {
 			at = "head",
-			expect = "\x56\x8B\xF1\x8B\x8E\xAC\x00\x00\x00",
+			expect = "push esi; mov esi, ecx; mov ecx, [esi + 0xac]",
 			ret = "void",
 			stack_bytes = 8,
 		}, function(ctx)
@@ -426,7 +441,7 @@ function M.copyblock()
 		"copyblock",
 		mixin.inject(COPY_BLOCK_HELPER, {
 			at = "head",
-			expect = "\x8B\x44\x24\x04\x56\x57\x8D\x71\x04",
+			expect = "mov eax, [esp + 4]; push esi; push edi; lea esi, [ecx + 4]",
 			ret = "void",
 			stack_bytes = 4,
 			args = { dst = { t = "ptr", idx = 0 } },
@@ -447,7 +462,7 @@ function M.handle130()
 		mixin.inject(HANDLE_LOOKUP_FN, {
 			at = "addr", redirect = true,
 			addr = 0xf,
-			expect = "\x8B\x80\x30\x01\x00\x00",
+			expect = "mov eax, [eax + 0x130]",
 			locals = { obj = { reg = "eax", type = "ptr" } },
 		}, function(ctx)
 			if ctx.obj == 0 then
@@ -462,23 +477,23 @@ end
 -- FPV entry gates: GetNbPlayer()==1 check before dyn state 0xc
 function M.fpv()
 	return byte_patch("fpv", {
-		{ 0x5fe6a1, "\x75\x2C", NOP2 },
-		{ 0x608820, "\x75\x2B", NOP2 },
+		{ 0x5fe6a1, "jne 0x5fe6cf", NOP2 },
+		{ 0x608820, "jne 0x60884d", NOP2 },
 	})
 end
 
 -- Mission template prune: keep non-global templates in multiplayer
 function M.missiontemplates()
 	return byte_patch("missiontemplates", {
-		{ 0x6d3eeb, "\x7E\x0D", "\xEB\x0D" },
+		{ 0x6d3eeb, "jle 0x6d3efa", "\xEB\x0D" },
 	})
 end
 
 -- Damage gates: remove multiplayer single-player checks
 function M.health()
 	return byte_patch("health", {
-		{ 0x60d2ee, "\x74\x1A", NOP2 },
-		{ 0x604028, "\x74\x10", NOP2 },
+		{ 0x60d2ee, "je 0x60d30a", NOP2 },
+		{ 0x604028, "je 0x60403a", NOP2 },
 	})
 end
 
@@ -486,9 +501,9 @@ end
 function M.nrjshared()
 	const ZERO_EAX_NOP2 = "\x31\xC0\x90\x90"
 	return byte_patch("nrjshared", {
-		{ 0x6b949c, "\x8B\x44\x24\x0C", ZERO_EAX_NOP2 },
-		{ 0x6b9657, "\x8B\x44\x24\x08", ZERO_EAX_NOP2 },
-		{ 0x6b968b, "\x8B\x44\x24\x08", ZERO_EAX_NOP2 },
+		{ 0x6b949c, "mov eax, [esp + 0xc]", ZERO_EAX_NOP2 },
+		{ 0x6b9657, "mov eax, [esp + 8]", ZERO_EAX_NOP2 },
+		{ 0x6b968b, "mov eax, [esp + 8]", ZERO_EAX_NOP2 },
 	})
 end
 
@@ -541,7 +556,7 @@ function M.allbreak()
 		"allbreak",
 		mixin.inject(wmtk.fns.Mission_AllBreak.vfunc_84, {
 			at = "addr", redirect = true,
-			expect = "\xE8\xAB\xFD\xFF\xFF",
+			expect = "call 0x701f10",
 		}, function(ctx)
 			if get_nb_player() >= 2 then
 				ctx:exit(ALLBREAK_STUB_EXIT)
@@ -559,11 +574,11 @@ function M.p2panels()
 		return true
 	end
 
-	local PAWN_INPUT_EAX = "\x8B\x80\xF4\x00\x00\x00"
-	local PAWN_INPUT_ECX = "\x8B\x8E\xF4\x00\x00\x00"
-	local CAM_ADD_CELL_EXPECT = "\x05\x14\x01\x00\x00\x8B\x40\x04"
-	local CAM_LOAD_CELL_EXPECT = "\x8B\x80\x18\x01\x00\x00"
-	local WORLD_VP_HEAD = "\xA1\x40\xE7\x92\x00\x53"
+	local PAWN_INPUT_EAX = "mov eax, [eax + 0xf4]"
+	local PAWN_INPUT_ECX = "mov ecx, [esi + 0xf4]"
+	local CAM_ADD_CELL_EXPECT = "add eax, 0x114; mov eax, [eax + 4]"
+	local CAM_LOAD_CELL_EXPECT = "mov eax, [eax + 0x118]"
+	local WORLD_VP_HEAD = "mov eax, [0x92e740]; push ebx"
 	local SET_FIX_CAMERA_EXIT = 0x6d9b5c -- SetFixCamera early exit
 	local CAM_CELL_HOOKS = {
 		holder = { reg = "eax", type = "ptr" },
@@ -575,7 +590,7 @@ function M.p2panels()
 	-- (a) slot42 store: stack arg0 = &entering handle
 	mixin.inject(wmtk.fns.MissionVolumeAgent_G.RestartMission, {
 		at = "head",
-		expect = "\x56\x57\x8B\x7C\x24\x0C",
+		expect = "push esi; push edi; mov edi, [esp + 0xc]",
 		ret = "void",
 		args = { handle_ptr = { t = "ptr", idx = 0 } },
 	}, function(ctx)
@@ -592,7 +607,7 @@ function M.p2panels()
 	-- (a2) bind triggering template to volume owner before setup GMP calls
 	mixin.inject(wmtk.fns.Mission_MiniGame.SetUpMission, {
 		at = "head",
-		expect = "\x56\x8B\xF1\x8B\x0D\x4C\xE7\x92\x00",
+		expect = "push esi; mov esi, ecx; mov ecx, [0x92e74c]",
 		ret = "void",
 	}, function(ctx)
 		own_claim_template(ctx.this)
@@ -601,24 +616,24 @@ function M.p2panels()
 	-- (b) GetMainPlayer binds via return-address whitelist (C++ handler)
 	mixin.inject_c(wmtk.fns.ScriptManager_G.GetMainPlayer, {
 		at = "head",
-		expect = "\x83\x3D\x64\xE7\x92\x00\x00",
+		expect = "cmp [0x92e764], 0",
 		args = { slot = { t = "i32", idx = 0 } },
 	}, "gmp_bind")
 
 	-- Capture current mission template for whitelisted GetMainPlayer sites
 	mixin.inject_c(wmtk.fns.Mission_MiniGame.vfunc_32, { -- SetUpHUD partner
 		at = "head",
-		expect = "\x8B\x44\x24\x04\x56",
+		expect = "mov eax, [esp + 4]; push esi",
 		ret = "void",
 	}, "p2_tpl_capture")
 	mixin.inject_c(wmtk.fns.Mission_MiniGame.UnSetUpHUD, {
 		at = "head",
-		expect = "\x8B\x44\x24\x04\x50",
+		expect = "mov eax, [esp + 4]; push eax",
 		ret = "void",
 	}, "p2_tpl_capture")
 	mixin.inject_c(0x6f1a60, { -- template/setup GMP capture site
 		at = "head",
-		expect = "\x8B\x01\x8B\x90\x24\x02\x00\x00",
+		expect = "mov eax, [ecx]; mov edx, [eax + 0x224]",
 		ret = "void",
 	}, "p2_tpl_capture")
 
@@ -656,8 +671,8 @@ function M.p2panels()
 			tpl_is_stack = true,
 			expect = PAWN_INPUT_ECX,
 		},
-		{ fn = 0x6ed1b0, addr = 0x64, output_reg = "ecx", tpl_ref = "esi", expect = "\x8B\x8F\xF4\x00\x00\x00" },
-		{ fn = 0x6e3bc0, addr = 0x6b, output_reg = "eax", tpl_ref = "edi", expect = "\x8B\x86\xF4\x00\x00\x00" },
+		{ fn = 0x6ed1b0, addr = 0x64, output_reg = "ecx", tpl_ref = "esi", expect = "mov ecx, [edi + 0xf4]" },
+		{ fn = 0x6e3bc0, addr = 0x6b, output_reg = "eax", tpl_ref = "edi", expect = "mov eax, [esi + 0xf4]" },
 	}) do
 		const tpl_cell = site.tpl_is_stack ? { stack = site.tpl_ref, type = "ptr" } : { reg = site.tpl_ref, type = "ptr" }
 		mixin.inject(site.fn, {
@@ -677,7 +692,7 @@ function M.p2panels()
 	mixin.inject(wmtk.fns.MissionTemplate_G.SetFixCamera, {
 		at = "addr", redirect = true,
 		addr = 0x225,
-		expect = "\x8B\x40\x04\x50\xE8\xC2\xCF\xEA\xFF",
+		expect = "mov eax, [eax + 4]; push eax; call 0x586a70",
 		locals = CAM_CELL_HOOKS,
 	}, function(ctx)
 		if ctx.holder < 0x10000 then
@@ -697,10 +712,10 @@ function M.p2panels()
 
 	local CAM_RESTORE_FN = 0x6d9760 -- camera restore function
 	local CAM_RESTORE_HOOKS = {
-		{ addr = 0x3a, expect = "\x8B\x40\x04\x50\xE8\xCD\xD2\xEA\xFF" },
-		{ addr = 0x68, expect = "\x8B\x40\x04\x50\xE8\x9F\xD2\xEA\xFF" },
-		{ addr = 0xa6, expect = "\x8B\x40\x04\x50\xE8\x61\xD2\xEA\xFF" },
-		{ addr = 0xdd, expect = "\x8B\x40\x04\x50\xE8\x2A\xD2\xEA\xFF" },
+		{ addr = 0x3a, expect = "mov eax, [eax + 4]; push eax; call 0x586a70" },
+		{ addr = 0x68, expect = "mov eax, [eax + 4]; push eax; call 0x586a70" },
+		{ addr = 0xa6, expect = "mov eax, [eax + 4]; push eax; call 0x586a70" },
+		{ addr = 0xdd, expect = "mov eax, [eax + 4]; push eax; call 0x586a70" },
 	}
 	for _, hook in ipairs(CAM_RESTORE_HOOKS) do
 		mixin.inject(CAM_RESTORE_FN, {
@@ -715,14 +730,14 @@ function M.p2panels()
 	mixin.inject(CAM_DRIVER_FN, {
 		at = "addr", redirect = true,
 		addr = 0x22,
-		expect = "\x8B\x40\x04\x50\xE8\xC5\xD3\xEA\xFF",
+		expect = "mov eax, [eax + 4]; push eax; call 0x586a70",
 		locals = CAM_CELL_HOOKS,
 	}, resolve_cam_cell)
 
 	-- (f) exitfix: restore saved follow offset, clear fixed-camera state
 	mixin.inject(wmtk.fns.CameraMove_G.SnapCameraToSource, {
 		at = "head",
-		expect = "\x8B\x44\x24\x04\xD9\xE8",
+		expect = "mov eax, [esp + 4]; fld1",
 		ret = "void",
 		stack_bytes = 4,
 		args = { _ = { t = "ptr", idx = 0 } },
@@ -744,7 +759,7 @@ function M.p2panels()
 	-- (f) basev31fix: clear fixed-camera state on template end (C handler)
 	mixin.inject_c(wmtk.fns.MissionTemplate_G.UnSetUpMission, {
 		at = "head",
-		expect = "\x83\xEC\x08\x53\x33\xDB",
+		expect = "sub esp, 8; push ebx; xor ebx, ebx",
 		ret = "void",
 		args = { _ = { t = "u8", idx = 0 } },
 	}, "cam_clear_unsetup")
@@ -753,7 +768,7 @@ function M.p2panels()
 	mixin.inject(P2_EXIT_CLEANUP, {
 		at = "addr", redirect = true,
 		addr = 0x54,
-		expect = "\x6A\x00\x8B\xCB\xE8\xE3\x55\xFF\xFF",
+		expect = "push 0; mov ecx, ebx; call 0x6d9090",
 		locals = { tmpl = { reg = "ebx", type = "ptr" } },
 	}, function(ctx)
 		wmtk.call(P2_CLEAR_INPUTS, { conv = "stdcall" }, owner_of_template(ctx.tmpl))
@@ -763,7 +778,7 @@ function M.p2panels()
 	mixin.inject(wmtk.fns.Mission_MiniGame.UnSetUpMission, {
 		at = "return",
 		addr = 0x2c,
-		expect = "\x5E\x5B\xC2\x08\x00",
+		expect = "pop esi; pop ebx; ret 8",
 	}, function(_)
 		owner_refresh_global()
 	end)
@@ -773,19 +788,59 @@ function M.p2panels()
 	return true
 end
 
+-- Charm/music action in multiplayer: allow both players, latest press
+-- overrides HUD/owner without restarting music, keep music while any holds
+function M.charm()
+	if already("charm") then
+		return true
+	end
+	if !mixin.bytes(0x6129c0, "jne 0x612d0d", "\x90\x90\x90\x90\x90\x90") then
+		warn("charmfix: bad MP gate site 0x6129c0")
+		return false
+	end
+	const hooks = {
+		{
+			addr = 0x5ee,
+			expect = "call 0x60e020",
+			redirect = true,
+			handler = "charm_enter",
+		},
+		{
+			addr = 0x754,
+			expect = "mov ecx, [0x92e74c]",
+			handler = "charm_exit",
+		},
+	}
+	for _, hook in ipairs(hooks) do
+		const id = mixin.inject_c(wmtk.fns.PlayerMove_G.Update, {
+			at = "addr",
+			addr = hook.addr,
+			expect = hook.expect,
+			redirect = hook.redirect,
+		}, hook.handler)
+		if id == nil || id < 0 then
+			warn("charmfix: mixin install failed (%s)", hook.handler)
+			return false
+		end
+	end
+	mark("charm")
+	dbg("charmfix: mixins applied")
+	return true
+end
+
 -- Enemy AI target selection: GetMainPlayer binds use TLS enemy slot
 function M.enemytarget()
 	if already("enemytarget") then
 		return true
 	end
-	const UPD_SM_HEAD = "\xD9\x44\x24\x04\x83\xEC\x08"
-	const UPD_SM_RET = "\x5F\x5E\x83\xC4\x08\xC2\x08\x00"
-	const CMD_HEAD = "\x8B\x44\x24\x08\xD9\x44\x24\x04\x50\x51"
-	const CMD_RET = "\xC2\x08\x00\xCC\xCC"
+	const UPD_SM_HEAD = "fld [esp + 4]; sub esp, 8"
+	const UPD_SM_RET = "pop edi; pop esi; add esp, 8; ret 8"
+	const CMD_HEAD = "mov eax, [esp + 8]; fld [esp + 4]; push eax; push ecx"
+	const CMD_RET = "ret 8; int3; int3"
 	-- hardcoded slot-0 player agent resolution (world+0x120[0])
 	const ENEMY_TARGET_AGENT = 0x626340
 	const ENEMY_REACH_CHECK = 0x6263e0
-	const WORLD_PLAYER_ARRAY = "\x05\x1C\x01\x00\x00"
+	const WORLD_PLAYER_ARRAY = "add eax, 0x11c"
 	const hooks = {
 		{
 			fn = ENEMY_TARGET_AGENT,
@@ -821,12 +876,12 @@ function M.enemytarget()
 		-- outside the update hooks; restore enemy TLS for its GetMainPlayer
 		{
 			fn = wmtk.fns.CS_Class_ELEC.MessageEvent,
-			spec = { at = "head", expect = "\x81\xEC\xD0\x00\x00\x00", ret = "void" },
+			spec = { at = "head", expect = "sub esp, 0xd0", ret = "void" },
 			handler = "enemy_state_ctx_enter",
 		},
 		{
 			fn = wmtk.fns.CS_Class_ELEC.MessageEvent,
-			spec = { at = "return", addr = 0x23a, expect = "\xC3\xCC\xCC\xCC\xCC", ret = "void" },
+			spec = { at = "return", addr = 0x23a, expect = "ret; int3; int3; int3; int3", ret = "void" },
 			handler = "enemy_ctx_leave",
 		},
 	}
@@ -880,32 +935,32 @@ function M.rtctransition()
 	mixin.inject_c(wmtk.fns.VolumeRTC_G.vfunc_36, {
 		at = "head",
 		ret = "void",
-		expect = "\x81\xEC\x84\x00\x00\x00\xA1\x40\x6D\x8C\x00\x33\xC4\x89\x84\x24\x80\x00\x00\x00",
+		expect = "sub esp, 0x84; mov eax, [0x8c6d40]; xor eax, esp; mov [esp + 0x80], eax",
 		args = { handle_ptr = handle_arg },
 	}, "rtc_cap36")
 	mixin.inject_c(wmtk.fns.VolumeRTC_G.vfunc_38, {
 		at = "head",
 		ret = "void",
-		expect = "\x56\x8B\xF1\x8B\x0D\x40\xE7\x92\x00",
+		expect = "push esi; mov esi, ecx; mov ecx, [0x92e740]",
 		args = { handle_ptr = handle_arg },
 	}, "rtc_cap38")
 	mixin.inject_c(EVENEMENT_FIRE_CHOKE, {
 		at = "head",
 		ret = "void",
-		expect = "\x56\x57\x8B\x7C\x24\x0C",
+		expect = "push esi; push edi; mov edi, [esp + 0xc]",
 		args = { handle_ptr = handle_arg },
 	}, "rtc_cap6380")
 	mixin.inject_c(wmtk.fns.EvenementVolAgent_G.Inside, {
 		at = "head",
 		ret = "void",
-		expect = "\x81\xEC\x20\x01\x00\x00\xA1\x40\x6D\x8C\x00\x33\xC4\x89\x84\x24\x1C\x01\x00\x00",
+		expect = "sub esp, 0x120; mov eax, [0x8c6d40]; xor eax, esp; mov [esp + 0x11c], eax",
 		args = { handle_ptr = handle_arg },
 	}, "rtc_capinside")
 
 	-- Start latch (C handler: Start may run inside a Lua coroutine)
 	mixin.inject_c(wmtk.fns.RtcScriptAgent_G.Start, {
 		at = "head",
-		expect = "\x8B\x44\x24\x04\x85\xC0\x56\x57\x8B\xF1",
+		expect = "mov eax, [esp + 4]; test eax, eax; push esi; push edi; mov esi, ecx",
 		ret = "void",
 		args = { _ = { t = "ptr", idx = 0 } },
 	}, "rtc_start_latch")
@@ -914,7 +969,7 @@ function M.rtctransition()
 	mixin.inject(wmtk.fns.RtcScriptAgent_G.EndRTC, {
 		at = "addr", redirect = true,
 		addr = 0x708,
-		expect = "\x8B\x0D\x4C\xE7\x92\x00\x6A\x00\xE8\xBB\x9E\x01\x00",
+		expect = "mov ecx, [0x92e74c]; push 0; call 0x6b3740",
 		locals = { player_mid = { reg = "eax", type = "ptr" } },
 	}, function(ctx)
 		ctx.player_mid = get_main_player(rtc_valid() ? rtc_slot() : 0)
@@ -926,17 +981,17 @@ function M.rtctransition()
 		{
 			addr = 0x40,
 			def = 0,
-			expect = "\xC7\x44\x24\x04\x00\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x4D\xCC\x01\x00",
+			expect = "mov [esp + 4], 0; mov ecx, [0x92e74c]; jmp 0x6b3740",
 		},
 		{
 			addr = 0x6a,
 			def = 1,
-			expect = "\xC7\x44\x24\x04\x01\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x23\xCC\x01\x00",
+			expect = "mov [esp + 4], 1; mov ecx, [0x92e74c]; jmp 0x6b3740",
 		},
 		{
 			addr = 0x481,
 			def = 0,
-			expect = "\xC7\x44\x24\x04\x00\x00\x00\x00\x8B\x0D\x4C\xE7\x92\x00\xE9\x0C\xC8\x01\x00",
+			expect = "mov [esp + 4], 0; mov ecx, [0x92e74c]; jmp 0x6b3740",
 		},
 	}) do
 		mixin.inject(wmtk.fns.RtcScriptAgent_G.GetFirstCreature, {
@@ -955,7 +1010,7 @@ function M.rtctransition()
 	mixin.inject(wmtk.fns.RtcScriptAgent_G.PauseProtagonist, {
 		at = "addr", redirect = true,
 		addr = 0xea,
-		expect = "\x8B\x80\x28\x01\x00\x00",
+		expect = "mov eax, [eax + 0x128]",
 		locals = { world = { reg = "eax", type = "ptr" } },
 	}, function(ctx)
 		local slot_arr = read_ptr(ctx.world + 0x128)
@@ -983,48 +1038,48 @@ function M.rtctransition()
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.UpdateCameraTransition,
 			addr = 0x1a,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x18\x03\xEF\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.Start,
 			addr = 0xcf,
-			expect = "\x8B\x80\x18\x01\x00\x00\x8B\x0D\x40\xE7\x92\x00\x50\xE8\xDF\xD9\xEE\xFF",
+			expect = "mov eax, [eax + 0x118]; mov ecx, [0x92e740]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.EndRTC,
 			addr = 0x271,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x81\xD6\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.EndRTC,
 			addr = 0x4e3,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x0F\xD4\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		-- GlobalTrackMessage camera cases 0x7b..0x7f
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x6db,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xB7\xCA\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x72d,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x65\xCA\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x7ce,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xC4\xC9\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x840,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\x52\xC9\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x8e8,
-			expect = "\x05\x14\x01\x00\x00\x8B\x40\x04\x50\xE8\xAA\xC8\xEE\xFF",
+			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
 		},
 	}) do
 		mixin.inject(site.fn, {
@@ -1045,7 +1100,7 @@ function M.rtctransition()
 		}, camcell_slot_cb)
 	end
 	for _, target in ipairs({ 0x697f9a, 0x697fbe }) do
-		install_camera_slot_site(target, "\x05\x14\x01\x00\x00\x8B\x40\x04")
+		install_camera_slot_site(target, "add eax, 0x114; mov eax, [eax + 4]")
 	end
 	for _, target in ipairs({
 		0x69c9b3,
@@ -1060,11 +1115,11 @@ function M.rtctransition()
 		0x69e91f,
 		0x69ec25,
 	}) do
-		install_camera_slot_site(target, "\x8B\x80\x18\x01\x00\x00")
+		install_camera_slot_site(target, "mov eax, [eax + 0x118]")
 	end
 
 	-- Camera viewport overrides for GlobalTrackMessage binds
-	const WORLD_VP_HEAD = "\xA1\x40\xE7\x92\x00\x53"
+	const WORLD_VP_HEAD = "mov eax, [0x92e740]; push ebx"
 	mixin.inject(wmtk.fns.Game_Z.RestoreVpCamera, {
 		at = "head",
 		expect = WORLD_VP_HEAD,
@@ -1096,8 +1151,8 @@ function M.rtctransition()
 
 	-- Track mover: substitute activator mid for player tracks
 	for _, site in ipairs({
-		{ addr = 0x371, expect = "\x8B\x0D\x40\xE7\x92\x00\x57\xE8\xF3\xAB\xEE\xFF" },
-		{ addr = 0x397, expect = "\x8B\x0D\x40\xE7\x92\x00\x57\xE8\xCD\xAB\xEE\xFF" },
+		{ addr = 0x371, expect = "mov ecx, [0x92e740]; push edi; call 0x586a70" },
+		{ addr = 0x397, expect = "mov ecx, [0x92e740]; push edi; call 0x586a70" },
 	}) do
 		mixin.inject(wmtk.fns.RtcTrackEntry.Update, {
 			at = "addr", redirect = true,
@@ -1150,7 +1205,7 @@ function M.rtctransition()
 	-- GOTO handler: rewrite record+4 before resolving creature
 	mixin.inject(wmtk.fns.RtcScriptAgent_G.CmdGoto, {
 		at = "head",
-		expect = "\x80\x7C\x24\x04\x00\x56\x8B\xF2",
+		expect = "cmp [esp + 4], 0; push esi; mov esi, edx",
 		ret = "void",
 		args = { skip = { t = "u8", idx = 0 } },
 	}, function(ctx)
@@ -1163,7 +1218,7 @@ function M.rtctransition()
 	local HANDLER_OPCODE_0F = 0x69dd60 -- RTC opcode 0xf handler
 	mixin.inject(HANDLER_OPCODE_0F, {
 		at = "head",
-		expect = "\x55\x57\x8B\xF9\x8B\x0D\x40\xE7\x92\x00",
+		expect = "push ebp; push edi; mov edi, ecx; mov ecx, [0x92e740]",
 		ret = "void",
 	}, function(ctx)
 		rewrite_record(ctx.this)
@@ -1172,7 +1227,7 @@ function M.rtctransition()
 	-- InterpNextCommand: rewrite player records once before dispatch
 	mixin.inject(wmtk.fns.RtcScriptAgent_G.InterpNextCommand, {
 		at = "head",
-		expect = "\x53\x56\x8B\xF1\x32\xDB",
+		expect = "push ebx; push esi; mov esi, ecx; xor bl, bl",
 		ret = "void",
 	}, function(ctx)
 		if !rtc_locked() || rget(RTC_RECDONE) != 0 then
@@ -1214,7 +1269,7 @@ function M.rtctransition()
 	local START_TRACK_FN = 0x69c810 -- RtcScripted_G::StartTrack
 	mixin.inject(START_TRACK_FN, {
 		at = "head",
-		expect = "\x53\x56\x57\x8D\x44\x24\x10\x8B\xD9",
+		expect = "push ebx; push esi; push edi; lea eax, [esp + 0x10]; mov ebx, ecx",
 		ret = "void",
 		args = { node_handle = { t = "u32", idx = 0 } },
 	}, function(ctx)
@@ -1278,7 +1333,7 @@ function M.rtctransition()
 	-- RtcScripted_G::Update: rewrite stored track handles every frame
 	mixin.inject(wmtk.fns.RtcScripted_G.Update, {
 		at = "head",
-		expect = "\xD9\x44\x24\x04\x83\xEC\x08\x55\x56\x51\xD9\x1C\x24\x8B\xF1",
+		expect = "fld [esp + 4]; sub esp, 8; push ebp; push esi; push ecx; fstp [esp]; mov esi, ecx",
 		ret = "void",
 	}, function(ctx)
 		if !rtc_locked() then
@@ -1377,6 +1432,7 @@ function M.on_init()
 		"sound",
 		"camera",
 		"dummygen",
+		"minimap",
 		"gameclip",
 		"mission",
 		"copyblock",
@@ -1388,6 +1444,7 @@ function M.on_init()
 		"nrjhud",
 		"allbreak",
 		"p2panels",
+		"charm",
 		"enemytarget",
 		"rtctransition",
 	}) do
