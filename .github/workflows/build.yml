@@ -1,0 +1,120 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Resolve LLVM Nightly Installer
+      id: resolve-llvm
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        "asset_name=$(gh release view nightly --repo widberg/llvm-project-widberg-extensions --json assets --jq '.assets[] | select(.name | endswith(".exe")) | .name')" >> $env:GITHUB_OUTPUT
+
+    - name: Cache LLVM Widberg
+      id: cache-llvm
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: C:\Tools\llvm-widberg
+        key: llvm-widberg-${{ runner.os }}-${{ steps.resolve-llvm.outputs.asset_name }}
+
+    - if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
+      name: Install LLVM Widberg
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        LLVM_ASSET_NAME: ${{ steps.resolve-llvm.outputs.asset_name }}
+      run: |
+        gh release download nightly --repo widberg/llvm-project-widberg-extensions --pattern "$env:LLVM_ASSET_NAME" --dir C:\TEMP --clobber
+        Start-Process -FilePath "C:\TEMP\$env:LLVM_ASSET_NAME" -ArgumentList '/S','/D=C:\Tools\llvm-widberg' -Wait
+
+    - name: Build
+      shell: pwsh
+      run: |
+        cmd /d /s /c ('"' + (& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath) + '\VC\Auxiliary\Build\vcvarsall.bat" x86 && cmake -B build -GNinja -DLLVM_WIDBERG="C:\Tools\llvm-widberg" && cmake --build build')
+
+    - name: Package mods
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force pkg/mods | Out-Null
+        $found = $false
+        Get-ChildItem -Path src -Directory | ForEach-Object {
+          $mod = $_.Name
+          $dest = "pkg/mods/$mod"
+          $cpp = Join-Path $_.FullName "cpp"
+          $lua = Join-Path $_.FullName "lua"
+          if (Test-Path $cpp) {
+            $dll = Get-ChildItem -Path build -Recurse -Filter "$mod.dll" | Select-Object -First 1
+            if (-not $dll) { throw "$mod.dll not found in build output" }
+            New-Item -ItemType Directory -Force $dest | Out-Null
+            Copy-Item $dll.FullName "$dest/$mod.dll"
+            $found = $true
+          }
+          if (Test-Path $lua) {
+            $files = Get-ChildItem -Path $lua -Filter *.lua
+            if ($files) {
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              Copy-Item $files.FullName $dest
+              $found = $true
+            }
+          }
+        }
+        if (-not $found) { throw "No mod files packaged" }
+        if (Test-Path wmtk-coop.zip) { Remove-Item wmtk-coop.zip }
+        Compress-Archive -Path pkg/mods -DestinationPath wmtk-coop.zip
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: wmtk-coop
+        path: wmtk-coop.zip
+        retention-days: 30
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        persist-credentials: false
+
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: wmtk-coop
+        path: dist
+
+    - name: Publish release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tag="${{ github.ref_name }}"
+        if gh release view "$tag" >/dev/null 2>&1; then
+          gh release upload "$tag" dist/wmtk-coop.zip --clobber
+        else
+          gh release create "$tag" dist/wmtk-coop.zip --title "$tag" --generate-notes
+        fi
