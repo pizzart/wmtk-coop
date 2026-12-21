@@ -309,7 +309,6 @@ function M.sound()
 			at = "addr", redirect = true,
 			addr = 0x135,
 			expect = "\x8B\x4C\x24\x0C\x8B\x96\x30\x01\x00\x00",
-			exit = SOUND_NOT_FOUND,
 			locals = {
 				sound_mgr = { reg = "esi", type = "ptr" },
 				lookup_arg = { reg = "ecx", type = "ptr" },
@@ -318,7 +317,7 @@ function M.sound()
 			},
 		}, function(ctx)
 			if ctx.sound_mgr == 0 then
-				ctx:exit()
+				ctx:exit(SOUND_NOT_FOUND)
 				return
 			end
 			ctx.lookup_arg = ctx.voice
@@ -336,7 +335,6 @@ function M.camera()
 			at = "addr", redirect = true,
 			addr = 0x0f1,
 			expect = "\x8B\x40\x78\x8B\x48\x30\x8B\x50\x34\x8B\x40\x38",
-			exit = CAMERA_EARLY_RETURN,
 			locals = {
 				target = { reg = "eax", type = "ptr" },
 				x = { reg = "ecx", type = "ptr" },
@@ -344,7 +342,7 @@ function M.camera()
 			},
 		}, function(ctx)
 			if ctx.target == 0 then
-				ctx:exit()
+				ctx:exit(CAMERA_EARLY_RETURN)
 				return
 			end
 			const node = read_ptr(ctx.target + 0x78)
@@ -382,7 +380,6 @@ function M.gameclip()
 			at = "addr", redirect = true,
 			addr = 0x7d,
 			expect = "\x8B\x86\x30\x01\x00\x00",
-			exit = GAMECLIP_LOOP,
 			locals = {
 				camera_user = { reg = "esi", type = "ptr" },
 				target = { reg = "eax", type = "ptr" },
@@ -400,7 +397,7 @@ function M.gameclip()
 			wmtk.mem.write_ptr(record + 4, 0)
 			ctx.index += 1
 			ctx.record += 0xc
-			ctx:exit()
+			ctx:exit(GAMECLIP_LOOP)
 		end)
 	)
 end
@@ -451,11 +448,10 @@ function M.handle130()
 			at = "addr", redirect = true,
 			addr = 0xf,
 			expect = "\x8B\x80\x30\x01\x00\x00",
-			exit = HANDLE_NOT_FOUND,
 			locals = { obj = { reg = "eax", type = "ptr" } },
 		}, function(ctx)
 			if ctx.obj == 0 then
-				ctx:exit()
+				ctx:exit(HANDLE_NOT_FOUND)
 				return
 			end
 			ctx.obj = read_ptr(ctx.obj + 0x130)
@@ -546,10 +542,9 @@ function M.allbreak()
 		mixin.inject(wmtk.fns.Mission_AllBreak.vfunc_84, {
 			at = "addr", redirect = true,
 			expect = "\xE8\xAB\xFD\xFF\xFF",
-			exit = ALLBREAK_STUB_EXIT,
 		}, function(ctx)
 			if get_nb_player() >= 2 then
-				ctx:exit()
+				ctx:exit(ALLBREAK_STUB_EXIT)
 				return
 			end
 			wmtk.call_thiscall(wmtk.fns.Mission_AllBreak.ResetBrokenCrates, nil, ctx.this)
@@ -683,11 +678,10 @@ function M.p2panels()
 		at = "addr", redirect = true,
 		addr = 0x225,
 		expect = "\x8B\x40\x04\x50\xE8\xC2\xCF\xEA\xFF",
-		exit = SET_FIX_CAMERA_EXIT,
 		locals = CAM_CELL_HOOKS,
 	}, function(ctx)
 		if ctx.holder < 0x10000 then
-			ctx:exit()
+			ctx:exit(SET_FIX_CAMERA_EXIT)
 			return
 		end
 		const owner = owner_of_template(ctx.tmpl)
@@ -821,6 +815,18 @@ function M.enemytarget()
 		{
 			fn = wmtk.fns.CreaturesMove_G.UpdateStateMachine,
 			spec = { at = "return", addr = 0x89, expect = UPD_SM_RET, ret = "void" },
+			handler = "enemy_ctx_leave",
+		},
+		-- CS_Class_ELEC::MessageEvent runs from Enemies_G message dispatch
+		-- outside the update hooks; restore enemy TLS for its GetMainPlayer
+		{
+			fn = wmtk.fns.CS_Class_ELEC.MessageEvent,
+			spec = { at = "head", expect = "\x81\xEC\xD0\x00\x00\x00", ret = "void" },
+			handler = "enemy_state_ctx_enter",
+		},
+		{
+			fn = wmtk.fns.CS_Class_ELEC.MessageEvent,
+			spec = { at = "return", addr = 0x23a, expect = "\xC3\xCC\xCC\xCC\xCC", ret = "void" },
 			handler = "enemy_ctx_leave",
 		},
 	}

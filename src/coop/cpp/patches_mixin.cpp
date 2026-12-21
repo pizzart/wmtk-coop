@@ -510,6 +510,27 @@ int enemy_ctx_enter(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// State object (ecx) +0x1c holds the owner move agent; used around
+// CS_Class_ELEC::MessageEvent, which runs from Enemies_G message dispatch
+// outside the normal update hooks
+int enemy_state_ctx_enter(WmtkHookCtx *ctx) {
+  uint32_t agent = 0;
+  uint32_t state = ctx->ecx;
+  if (state >= 0x10000 && g_nb != nullptr && g_nb() >= 2) {
+    uint32_t cand = 0;
+    uint32_t pawn = 0;
+    uint32_t flags = 0;
+    if (read_u32(state + 0x1c, cand) && cand != 0 &&
+        read_u32(cand + 0x4a4, pawn) && pawn != 0 &&
+        read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
+      agent = cand;
+  }
+  if (g_enemy_depth < kEnemyCtxMax)
+    g_enemy_stack[g_enemy_depth] = agent;
+  ++g_enemy_depth;
+  return WMTK_ACT_PASS;
+}
+
 uint32_t enemy_top_agent() {
   if (g_enemy_depth <= 0)
     return 0;
@@ -527,6 +548,9 @@ int enemy_ctx_leave(WmtkHookCtx *ctx) {
 }
 
 int enemy_target_ptr(WmtkHookCtx *ctx, uint32_t jump_pref) {
+  const uint32_t world = ctx->eax;
+  // redirect=true consumes the stolen add eax,0x11c: always replicate on pass
+  ctx->eax = world + 0x11c;
   if (g_nb == nullptr || g_nb() < 2)
     return WMTK_ACT_PASS;
   const uint32_t enemy = enemy_top_agent();
@@ -536,7 +560,7 @@ int enemy_target_ptr(WmtkHookCtx *ctx, uint32_t jump_pref) {
   if (slot <= 0 || slot > 3)
     return WMTK_ACT_PASS;
   uint32_t array = 0;
-  if (ctx->eax == 0 || !read_u32(ctx->eax + 0x120, array) || array == 0)
+  if (world == 0 || !read_u32(world + 0x120, array) || array == 0)
     return WMTK_ACT_PASS;
   ctx->eax = array + static_cast<uint32_t>(slot) * 4;
   ctx->action = WMTK_ACT_JUMP;
@@ -943,7 +967,8 @@ void register_handlers() {
       0x5f770d, 0x5f83d7, 0x5f88ec, 0x5f8b1c, 0x5f926a, 0x5f93c2, 0x5f955a,
       0x616341, 0x61652b, 0x616561, 0x6165a2, 0x616670, 0x6166c7, 0x61762c,
       0x6180cc, 0x61830f, 0x619010, 0x6191a6, 0x61922d, 0x619597, 0x61a079,
-      0x61aaf0, 0x61abf4, 0x61ade4, 0x61af0c, 0x61b5fa, 0x61bab5, 0x61bc84,
+      0x61a953, 0x61aaf0, 0x61abf4, 0x61ade4, 0x61af0c, 0x61b5fa, 0x61bab5,
+      0x61bc84,
       0x61c27b, 0x61c5c7, 0x61cc73, 0x61ce7a, 0x61d0eb, 0x61d448, 0x61deb8,
       0x61e1bd, 0x61f014, 0x61f863, 0x6202f3, 0x620390, 0x6205f8, 0x620a95,
       0x620b82, 0x620c35, 0x6211c9, 0x621269, 0x6213ea, 0x621d4c, 0x6224cb,
@@ -991,6 +1016,7 @@ void register_handlers() {
   g_api->register_c("dummygen_vis", &dummygen_vis);
   g_api->register_c("enemy_ctx_enter", &enemy_ctx_enter);
   g_api->register_c("enemy_ctx_leave", &enemy_ctx_leave);
+  g_api->register_c("enemy_state_ctx_enter", &enemy_state_ctx_enter);
   g_api->register_c("enemy_target_ptr_626340", &enemy_target_ptr_626340);
   g_api->register_c("enemy_target_ptr_6263e0", &enemy_target_ptr_6263e0);
 }
