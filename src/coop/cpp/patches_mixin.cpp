@@ -113,28 +113,26 @@ thread_local int g_enemy_depth = 0;
 thread_local int g_enemy_nb_cached = -1;
 thread_local bool g_enemy_selecting = false;
 
-typedef uint32_t (*GmpFn)(void *, int) WMTK_COOP_THISCALL;
+typedef uint32_t(WMTK_COOP_THISCALL *GmpFn)(void *, int);
 typedef uint32_t (*NbFn)();
-typedef uint32_t (*IsDeadFn)(void *, int) WMTK_COOP_THISCALL;
-typedef void (*FacingFn)(void *, float *) WMTK_COOP_THISCALL;
-typedef void (*FastPtrsFn)(void *) WMTK_COOP_THISCALL;
-typedef uint32_t ResolveHandleImpl(void *, const uint32_t *) WMTK_COOP_THISCALL;
-using ResolveHandleFn = ResolveHandleImpl *;
-typedef uint32_t (*Slot34Fn)(void *, int) WMTK_COOP_THISCALL;
-typedef uint32_t GetCameraNodeImpl(void *) WMTK_COOP_THISCALL;
-using GetCameraNodeFn = GetCameraNodeImpl *;
-typedef uint32_t DummyGenVisibleImpl(void *, uint32_t, uint32_t,
-                                     uint32_t) WMTK_COOP_THISCALL;
-using DummyGenVisibleFn = DummyGenVisibleImpl *;
-typedef uint32_t (*MusicGetFn)(void *) WMTK_COOP_THISCALL;
-typedef uint32_t (*IsMusicActiveFn)(void *) WMTK_COOP_THISCALL;
-typedef uint32_t (*GetMusicIdFn)(void *, int) WMTK_COOP_THISCALL;
-typedef void (*DialogWindowFn)(void *) WMTK_COOP_THISCALL;
-typedef void *(*MapItemCtorFn)(void *, const float *, uint32_t,
-                               uint32_t)WMTK_COOP_THISCALL;
-typedef void (*MapItemVecFn)(void *, const float *) WMTK_COOP_THISCALL;
-typedef void (*MapDrawFn)(void *, void *, uint32_t,
-                          uint32_t) WMTK_COOP_THISCALL;
+typedef uint32_t(WMTK_COOP_THISCALL *IsDeadFn)(void *, int);
+typedef void(WMTK_COOP_THISCALL *FacingFn)(void *, float *);
+typedef void(WMTK_COOP_THISCALL *FastPtrsFn)(void *);
+typedef uint32_t(WMTK_COOP_THISCALL *ResolveHandleFn)(void *,
+                                                       const uint32_t *);
+typedef uint32_t(WMTK_COOP_THISCALL *Slot34Fn)(void *, int);
+typedef uint32_t(WMTK_COOP_THISCALL *GetCameraNodeFn)(void *);
+typedef uint32_t(WMTK_COOP_THISCALL *DummyGenVisibleFn)(void *, uint32_t,
+                                                         uint32_t, uint32_t);
+typedef uint32_t(WMTK_COOP_THISCALL *MusicGetFn)(void *);
+typedef uint32_t(WMTK_COOP_THISCALL *IsMusicActiveFn)(void *);
+typedef uint32_t(WMTK_COOP_THISCALL *GetMusicIdFn)(void *, int);
+typedef void(WMTK_COOP_THISCALL *DialogWindowFn)(void *);
+typedef void *(WMTK_COOP_THISCALL *MapItemCtorFn)(void *, const float *,
+                                                  uint32_t, uint32_t);
+typedef void(WMTK_COOP_THISCALL *MapItemVecFn)(void *, const float *);
+typedef void(WMTK_COOP_THISCALL *MapDrawFn)(void *, void *, uint32_t,
+                                            uint32_t);
 
 GmpFn g_gmp = nullptr;
 NbFn g_nb = nullptr;
@@ -1450,7 +1448,7 @@ int enemy_state_node(WmtkHookCtx *ctx) {
     uint32_t fn = 0;
     if (read_u32(agent, vt) && vt >= 0x10000 && read_u32(vt + 0xa0, fn) &&
         fn != 0) {
-      typedef uint32_t (*CellPtrFn)(void *, uint32_t) WMTK_COOP_THISCALL;
+      typedef uint32_t(WMTK_COOP_THISCALL *CellPtrFn)(void *, uint32_t);
       const uint32_t cell = reinterpret_cast<CellPtrFn>(static_cast<uintptr_t>(
           fn))(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)), 0);
       if (cell >= 0x10000) {
