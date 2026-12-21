@@ -1,7 +1,3 @@
--- init.lua - single co-op mod entry (folder mod "coop")
--- Loads local modules, wires returned functions into _wmtk.hooks, and
--- exposes the mod API on wmtk.mods.coop for console use.
-
 require("asm")
 const patches = require("patches")
 const dbg = require("dbg")

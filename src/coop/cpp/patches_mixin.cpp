@@ -98,8 +98,11 @@ static_assert(sizeof(EnemyTargetEntry) == kEnemyTgtStride,
 
 enum class OwnerReg { None, Esi, EsiMinus3dc, EsiMinus54, Ebx, Edi, Tls };
 
-struct GmpRule {
+enum class GmpBindKind : uint8_t { Want, Saved, Rtc, Enemy };
+
+struct GmpBindEntry {
   uintptr_t ra;
+  GmpBindKind kind;
   OwnerReg reg;
   bool by_vol;
 };
@@ -107,6 +110,7 @@ struct GmpRule {
 thread_local uint32_t g_tpl_capture = 0;
 thread_local uint32_t g_enemy_stack[kEnemyCtxMax] = {};
 thread_local int g_enemy_depth = 0;
+thread_local int g_enemy_nb_cached = -1;
 thread_local bool g_enemy_selecting = false;
 
 typedef uint32_t (*GmpFn)(void *, int) WMTK_COOP_THISCALL;
@@ -148,13 +152,18 @@ MapItemCtorFn g_map_item_ctor = nullptr;
 MapItemVecFn g_map_item_setvec = nullptr;
 MapDrawFn g_map_draw = nullptr;
 
-std::vector<uintptr_t> g_gwants;
-std::vector<uintptr_t> g_lsaves;
-std::vector<uintptr_t> g_rtcs;
-std::vector<uintptr_t> g_enemy_gmp;
-std::vector<GmpRule> g_gmp_rules;
+std::vector<GmpBindEntry> g_gmp_binds; // sorted by ra, one lookup per call
 uintptr_t g_leveltrans_ret = 0;
 uint32_t g_enemy_seq = 0;
+
+// Player count for MP gates: uses the ctx-enter cached value inside an
+// enemy ctx, otherwise calls GetNbPlayer. Coop handlers gate on < 2 so
+// the native SP path runs untouched in single-player
+int mp_count() {
+  if (g_enemy_depth > 0 && g_enemy_nb_cached >= 0)
+    return g_enemy_nb_cached;
+  return g_nb != nullptr ? static_cast<int>(g_nb()) : 0;
+}
 
 uintptr_t runtime_of_pref(uintptr_t pref) {
   if (g_exe_base == 0)
@@ -168,9 +177,35 @@ uint8_t *state_block(const char *name, size_t size) {
   return static_cast<uint8_t *>(g_api->state_block(name, size));
 }
 
+// State blocks are process-lifetime stable; caching avoids a string-keyed
+// map lookup on hot paths (gmp_bind fires on every GetMainPlayer call)
+uint8_t *panel_block_ptr() {
+  static uint8_t *p = nullptr;
+  if (p == nullptr)
+    p = state_block("p2panel", 64);
+  return p;
+}
+
+uint8_t *rtc_block_ptr() {
+  static uint8_t *p = nullptr;
+  if (p == nullptr)
+    p = state_block("rtc", 256);
+  return p;
+}
+
 bool read_u32(uintptr_t addr, uint32_t &out) {
   return g_api != nullptr && g_api->mem_read != nullptr &&
          g_api->mem_read(addr, &out, sizeof(out)) != 0;
+}
+
+bool read_bytes(uintptr_t addr, void *out, size_t size) {
+  return g_api != nullptr && g_api->mem_read != nullptr &&
+         g_api->mem_read(addr, out, size) != 0;
+}
+
+bool write_bytes(uintptr_t addr, const void *data, size_t size) {
+  return g_api != nullptr && g_api->mem_write != nullptr &&
+         g_api->mem_write(addr, data, size) != 0;
 }
 
 bool read_f32(uintptr_t addr, float &out) {
@@ -203,6 +238,22 @@ void *global_object(const char *name) {
   return reinterpret_cast<void *>(static_cast<uintptr_t>(obj));
 }
 
+// game_data/level singletons are process-stable; caching avoids a
+// resolve_va name search plus a safe-read syscall per enemy slot check
+void *game_data_ptr() {
+  static void *p = nullptr;
+  if (p == nullptr)
+    p = global_object("game_data");
+  return p;
+}
+
+void *level_ptr() {
+  static void *p = nullptr;
+  if (p == nullptr)
+    p = global_object("level");
+  return p;
+}
+
 const uint32_t *as_handle_ptr(uint32_t addr) {
   return reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(addr));
 }
@@ -222,24 +273,14 @@ void log_warn(const char *fmt, ...) {
   g_api->log_msg(3, buf);
 }
 
-std::vector<uintptr_t> resolve_sorted(const uint32_t *prefs, size_t n) {
-  std::vector<uintptr_t> out;
-  out.reserve(n);
-  for (size_t i = 0; i < n; ++i)
-    out.push_back(runtime_of_pref(prefs[i]));
-  std::sort(out.begin(), out.end());
-  return out;
-}
-
-bool in_set(const std::vector<uintptr_t> &set, uintptr_t v) {
-  return std::binary_search(set.begin(), set.end(), v);
-}
-
 int32_t clamp3(uint8_t v) { return v <= 3 ? v : 0; }
 
 // Owner table access + panel global owner refresh
 uint8_t *owner_block() {
-  return static_cast<uint8_t *>(state_block("p2owner", kOwnerBlockSize));
+  static uint8_t *p = nullptr;
+  if (p == nullptr)
+    p = state_block("p2owner", kOwnerBlockSize);
+  return p;
 }
 
 bool owner_lookup(uint32_t key, bool by_vol, uint8_t &owner, uint8_t &saved) {
@@ -315,6 +356,8 @@ void owner_refresh_global(uint8_t *own, uint8_t *panel) {
 }
 
 int p2_tpl_capture(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   g_tpl_capture = ctx->ecx;
   return WMTK_ACT_PASS;
 }
@@ -326,35 +369,50 @@ EnemyTargetEntry *enemy_tgt_block() {
 }
 
 EnemyTargetEntry *enemy_tgt_find(uint32_t agent, bool create) {
+  // Same-agent lookups repeat back-to-back (selection per GMP override);
+  // memoize the last hit, validated against the entry agent field so
+  // eviction/reuse of the slot falls back to the full scan
+  static thread_local EnemyTargetEntry *memo_entry = nullptr;
+  static thread_local uint32_t memo_agent = 0;
+  if (agent == memo_agent && memo_entry != nullptr &&
+      memo_entry->agent == agent)
+    return memo_entry;
   auto *blk = enemy_tgt_block();
   if (blk == nullptr || agent == 0)
     return nullptr;
   EnemyTargetEntry *empty = nullptr;
   EnemyTargetEntry *oldest = nullptr;
+  EnemyTargetEntry *found = nullptr;
   for (int i = 0; i < kEnemyTgtSlots; ++i) {
     EnemyTargetEntry *e = blk + i;
-    if (e->agent == agent)
-      return e;
+    if (e->agent == agent) {
+      found = e;
+      break;
+    }
     if (e->agent == 0 && empty == nullptr)
       empty = e;
     if (oldest == nullptr || e->seq < oldest->seq)
       oldest = e;
   }
-  if (!create)
-    return nullptr;
-  EnemyTargetEntry *e = empty != nullptr ? empty : oldest;
-  if (e == nullptr)
-    return nullptr;
-  std::memset(e, 0, sizeof(*e));
-  e->agent = agent;
-  e->slot = 0xffffffffu;
-  return e;
+  if (found == nullptr && create) {
+    found = empty != nullptr ? empty : oldest;
+    if (found != nullptr) {
+      std::memset(found, 0, sizeof(*found));
+      found->agent = agent;
+      found->slot = 0xffffffffu;
+    }
+  }
+  if (found != nullptr) {
+    memo_entry = found;
+    memo_agent = agent;
+  }
+  return found;
 }
 
 bool enemy_player_pos(uint32_t mid, float out[3]) {
   if (mid == 0 || g_resolve_handle == nullptr)
     return false;
-  void *hm = global_object("level");
+  void *hm = level_ptr();
   if (hm == nullptr)
     return false;
   uint32_t entity = 0;
@@ -366,8 +424,7 @@ bool enemy_player_pos(uint32_t mid, float out[3]) {
   uint32_t node = 0;
   if (!read_u32(entity + 0x78, node) || node == 0)
     return false;
-  return read_f32(node + 0x30, out[0]) && read_f32(node + 0x34, out[1]) &&
-         read_f32(node + 0x38, out[2]);
+  return read_bytes(node + 0x30, out, 3 * sizeof(float));
 }
 
 bool enemy_agent_pos(uint32_t agent, float out[3]) {
@@ -376,19 +433,16 @@ bool enemy_agent_pos(uint32_t agent, float out[3]) {
     if (g_fastptr != nullptr)
       g_fastptr(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)));
     if (!read_u32(agent + 0x4a8, wrapper) || wrapper == 0)
-      return read_f32(agent + 0x9e8, out[0]) &&
-             read_f32(agent + 0x9ec, out[1]) && read_f32(agent + 0x9f0, out[2]);
+      return read_bytes(agent + 0x9e8, out, 3 * sizeof(float));
   }
   uint32_t node = 0;
   if (!read_u32(wrapper + 0x78, node) || node == 0)
-    return read_f32(agent + 0x9e8, out[0]) && read_f32(agent + 0x9ec, out[1]) &&
-           read_f32(agent + 0x9f0, out[2]);
-  return read_f32(node + 0x30, out[0]) && read_f32(node + 0x34, out[1]) &&
-         read_f32(node + 0x38, out[2]);
+    return read_bytes(agent + 0x9e8, out, 3 * sizeof(float));
+  return read_bytes(node + 0x30, out, 3 * sizeof(float));
 }
 
 bool enemy_rtc_slot(int slot) {
-  auto *rtc = state_block("rtc", 256);
+  auto *rtc = rtc_block_ptr();
   return rtc != nullptr && rtc[kRtcValid] != 0 && rtc[kRtcLocked] != 0 &&
          rtc[kRtcIdx] == slot;
 }
@@ -398,7 +452,7 @@ bool enemy_player_valid(int slot, uint32_t &mid, float pos[3]) {
     return false;
   if (enemy_rtc_slot(slot))
     return false;
-  void *gd = global_object("game_data");
+  void *gd = game_data_ptr();
   if (gd == nullptr)
     return false;
   mid = g_gmp(gd, slot);
@@ -412,11 +466,15 @@ bool enemy_player_valid(int slot, uint32_t &mid, float pos[3]) {
   return enemy_player_pos(mid, pos);
 }
 
+// Player count fetched once at ctx_enter; GetNbPlayer resolves the world
+// handle array, so avoid calling it per GetMainPlayer override
+int enemy_nb() { return mp_count(); }
+
 int enemy_select_target(uint32_t agent, float out_pos[3]) {
   EnemyTargetEntry *entry = enemy_tgt_find(agent, true);
   if (entry == nullptr)
     return -1;
-  if (g_nb == nullptr || g_nb() < 2) {
+  if (enemy_nb() < 2) {
     entry->slot = 0xffffffffu;
     return -1;
   }
@@ -453,7 +511,7 @@ int enemy_select_target(uint32_t agent, float out_pos[3]) {
   };
   Cand cands[4];
   int count = 0;
-  int nb = static_cast<int>(g_nb());
+  int nb = enemy_nb();
   if (nb > 4)
     nb = 4;
   for (int slot = 0; slot < nb; ++slot) {
@@ -518,8 +576,10 @@ int enemy_select_target(uint32_t agent, float out_pos[3]) {
 }
 
 int enemy_get_slot(uint32_t agent) {
-  if (agent == 0 || g_nb == nullptr || g_nb() < 2)
+  if (agent == 0 || enemy_nb() < 2)
     return -1;
+  // Re-select on every override: a per-update cached slot can go stale
+  // within a long-lived ctx span and stick to the wrong player
   float pos[3] = {};
   return enemy_select_target(agent, pos);
 }
@@ -527,13 +587,20 @@ int enemy_get_slot(uint32_t agent) {
 int enemy_ctx_enter(WmtkHookCtx *ctx) {
   uint32_t agent = 0;
   uint32_t thisp = ctx->ecx;
-  if (thisp >= 0x10000 && g_nb != nullptr && g_nb() >= 2) {
-    uint32_t pawn = 0;
-    uint32_t flags = 0;
-    if (read_u32(thisp + 0x4a4, pawn) && pawn != 0 &&
-        read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
-      agent = thisp;
+  g_enemy_nb_cached = -1;
+  // SP: no push (leave is a no-op at depth 0), native path untouched
+  if (g_nb != nullptr) {
+    g_enemy_nb_cached = static_cast<int>(g_nb());
+    if (g_enemy_nb_cached < 2) {
+      g_enemy_nb_cached = -1;
+      return WMTK_ACT_PASS;
+    }
   }
+  uint32_t pawn = 0;
+  uint32_t flags = 0;
+  if (read_u32(thisp + 0x4a4, pawn) && pawn != 0 &&
+      read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
+    agent = thisp;
   if (g_enemy_depth < kEnemyCtxMax)
     g_enemy_stack[g_enemy_depth] = agent;
   ++g_enemy_depth;
@@ -546,15 +613,22 @@ int enemy_ctx_enter(WmtkHookCtx *ctx) {
 int enemy_state_ctx_enter(WmtkHookCtx *ctx) {
   uint32_t agent = 0;
   uint32_t state = ctx->ecx;
-  if (state >= 0x10000 && g_nb != nullptr && g_nb() >= 2) {
-    uint32_t cand = 0;
-    uint32_t pawn = 0;
-    uint32_t flags = 0;
-    if (read_u32(state + 0x1c, cand) && cand != 0 &&
-        read_u32(cand + 0x4a4, pawn) && pawn != 0 &&
-        read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
-      agent = cand;
+  g_enemy_nb_cached = -1;
+  // SP: no push (leave is a no-op at depth 0), native path untouched
+  if (g_nb != nullptr) {
+    g_enemy_nb_cached = static_cast<int>(g_nb());
+    if (g_enemy_nb_cached < 2) {
+      g_enemy_nb_cached = -1;
+      return WMTK_ACT_PASS;
+    }
   }
+  uint32_t cand = 0;
+  uint32_t pawn = 0;
+  uint32_t flags = 0;
+  if (read_u32(state + 0x1c, cand) && cand != 0 &&
+      read_u32(cand + 0x4a4, pawn) && pawn != 0 &&
+      read_u32(pawn + 0x5c, flags) && (flags & 0x200) != 0)
+    agent = cand;
   if (g_enemy_depth < kEnemyCtxMax)
     g_enemy_stack[g_enemy_depth] = agent;
   ++g_enemy_depth;
@@ -581,10 +655,8 @@ int enemy_target_ptr(WmtkHookCtx *ctx, uint32_t jump_pref) {
   const uint32_t world = ctx->eax;
   // redirect=true consumes the stolen add eax,0x11c: always replicate on pass
   ctx->eax = world + 0x11c;
-  if (g_nb == nullptr || g_nb() < 2)
-    return WMTK_ACT_PASS;
   const uint32_t enemy = enemy_top_agent();
-  if (enemy == 0)
+  if (enemy == 0 || enemy_nb() < 2)
     return WMTK_ACT_PASS;
   const int slot = enemy_get_slot(enemy);
   if (slot <= 0 || slot > 3)
@@ -606,88 +678,131 @@ int enemy_target_ptr_6263e0(WmtkHookCtx *ctx) {
   return enemy_target_ptr(ctx, 0x626479);
 }
 
+// Installed at=call (shift=before): stack arg0 sits at [orig_esp] at
+// the call site, not at orig_esp+4 as at a head hook
+void gmp_set_slot_arg(WmtkHookCtx *ctx, uint32_t slot) {
+  *reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(ctx->orig_esp)) = slot;
+}
+
 int gmp_bind(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   const uintptr_t ra = ctx->return_addr;
-  if (in_set(g_gwants, ra) || in_set(g_lsaves, ra)) {
-    const auto *panel =
-        static_cast<const uint8_t *>(g_api->state_block("p2panel", 64));
-    const bool is_saved = in_set(g_lsaves, ra);
+  // Installed per GetMainPlayer call site (at=call), so this only runs at
+  // bind sites. Single sorted-table lookup over all bind kinds (sites are
+  // disjoint), keyed by cont (call+5 = the old return address). Enemy AI
+  // calls the same sites repeatedly, so memoize the last RA (table is
+  // fixed after register)
+  static thread_local uintptr_t memo_ra = 0;
+  static thread_local size_t memo_idx = static_cast<size_t>(-1);
+  const GmpBindEntry *bind = nullptr;
+  if (ra == memo_ra && memo_idx != static_cast<size_t>(-1) &&
+      memo_idx < g_gmp_binds.size() && g_gmp_binds[memo_idx].ra == ra) {
+    bind = &g_gmp_binds[memo_idx];
+  } else {
+    size_t lo = 0;
+    size_t hi = g_gmp_binds.size();
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (g_gmp_binds[mid].ra < ra)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < g_gmp_binds.size() && g_gmp_binds[lo].ra == ra) {
+      bind = &g_gmp_binds[lo];
+      memo_idx = lo;
+    } else {
+      memo_idx = static_cast<size_t>(-1);
+    }
+    memo_ra = ra;
+  }
+  if (bind == nullptr) {
+    if (ra == g_leveltrans_ret) {
+      // edi = &entering handle (callee-saved, intact at callee head)
+      uint32_t slot = 0;
+      uint32_t handle = 0;
+      void *lvl = level_ptr();
+      if (lvl != nullptr && g_resolve_handle != nullptr &&
+          read_u32(ctx->edi, handle) && handle != 0) {
+        uint32_t pawn = resolve_handle(lvl, &handle);
+        uint32_t flags = 0;
+        uint32_t idx = 0;
+        if (pawn != 0 && read_u32(pawn + 0x5c, flags) && (flags & 8) != 0 &&
+            read_u32(pawn + 0x128, idx) && idx <= 3)
+          slot = idx;
+      }
+      gmp_set_slot_arg(ctx, slot);
+    } else {
+      // Handler only runs at installed bind call sites, so a miss means
+      // the site nth resolved to a different GetMainPlayer call
+      static thread_local int miss_warned = 0;
+      if (miss_warned < 4) {
+        ++miss_warned;
+        const uintptr_t pref =
+            g_exe_base != 0 ? ra - g_exe_base + kPreferredBase : ra;
+        log_warn("wmtk.coop: gmp_bind call-site miss ra=0x%X (nth wrong?)",
+                 static_cast<unsigned>(pref));
+      }
+    }
+    return WMTK_ACT_PASS;
+  }
+  switch (bind->kind) {
+  case GmpBindKind::Want:
+  case GmpBindKind::Saved: {
+    const bool is_saved = bind->kind == GmpBindKind::Saved;
+    const uint8_t *panel = panel_block_ptr();
     uint8_t v = panel != nullptr
                     ? (is_saved ? panel[kPanelSaved] : panel[kPanelWant])
                     : 0;
     uint32_t key = 0;
-    bool by_vol = false;
-    for (const auto &rule : g_gmp_rules) {
-      if (rule.ra != ra)
-        continue;
-      by_vol = rule.by_vol;
-      switch (rule.reg) {
-      case OwnerReg::Esi:
-        key = ctx->esi;
-        break;
-      case OwnerReg::EsiMinus3dc:
-        key = ctx->esi - 0x3dc;
-        break;
-      case OwnerReg::EsiMinus54:
-        key = ctx->esi - 0x54;
-        break;
-      case OwnerReg::Ebx:
-        key = ctx->ebx;
-        break;
-      case OwnerReg::Edi:
-        key = ctx->edi;
-        break;
-      case OwnerReg::Tls:
-        key = g_tpl_capture;
-        break;
-      default:
-        key = 0;
-        break;
-      }
+    switch (bind->reg) {
+    case OwnerReg::Esi:
+      key = ctx->esi;
+      break;
+    case OwnerReg::EsiMinus3dc:
+      key = ctx->esi - 0x3dc;
+      break;
+    case OwnerReg::EsiMinus54:
+      key = ctx->esi - 0x54;
+      break;
+    case OwnerReg::Ebx:
+      key = ctx->ebx;
+      break;
+    case OwnerReg::Edi:
+      key = ctx->edi;
+      break;
+    case OwnerReg::Tls:
+      key = g_tpl_capture;
+      break;
+    default:
+      key = 0;
       break;
     }
     uint8_t owner = 0;
     uint8_t saved = 0;
-    if (key != 0 && owner_lookup(key, by_vol, owner, saved))
+    if (key != 0 && owner_lookup(key, bind->by_vol, owner, saved))
       v = is_saved ? saved : owner;
-    wmtk_ctx_set_arg(ctx, 0, static_cast<uint32_t>(clamp3(v)));
+    gmp_set_slot_arg(ctx, static_cast<uint32_t>(clamp3(v)));
     return WMTK_ACT_PASS;
   }
-  if (in_set(g_rtcs, ra)) {
-    const auto *rtc =
-        static_cast<const uint8_t *>(g_api->state_block("rtc", 256));
-    uint32_t slot =
-        (rtc[kRtcValid] != 0 && rtc[kRtcIdx] <= 3) ? rtc[kRtcIdx] : 0;
-    wmtk_ctx_set_arg(ctx, 0, slot);
+  case GmpBindKind::Rtc: {
+    const uint8_t *rtc = rtc_block_ptr();
+    uint32_t slot = (rtc != nullptr && rtc[kRtcValid] != 0 && rtc[kRtcIdx] <= 3)
+                        ? rtc[kRtcIdx]
+                        : 0;
+    gmp_set_slot_arg(ctx, slot);
     return WMTK_ACT_PASS;
   }
-  if (ra == g_leveltrans_ret) {
-    // edi = &entering handle (callee-saved, intact at callee head)
-    uint32_t slot = 0;
-    uint32_t handle = 0;
-    void *lvl = global_object("level");
-    if (lvl != nullptr && g_resolve_handle != nullptr &&
-        read_u32(ctx->edi, handle) && handle != 0) {
-      uint32_t pawn = resolve_handle(lvl, &handle);
-      uint32_t flags = 0;
-      uint32_t idx = 0;
-      if (pawn != 0 && read_u32(pawn + 0x5c, flags) && (flags & 8) != 0 &&
-          read_u32(pawn + 0x128, idx) && idx <= 3)
-        slot = idx;
-    }
-    wmtk_ctx_set_arg(ctx, 0, slot);
-    return WMTK_ACT_PASS;
-  }
-  if (in_set(g_enemy_gmp, ra)) {
-    if (g_nb == nullptr || g_nb() < 2)
-      return WMTK_ACT_PASS;
-    uint32_t agent = enemy_top_agent();
+  case GmpBindKind::Enemy: {
+    const uint32_t agent = enemy_top_agent();
     if (agent == 0)
       return WMTK_ACT_PASS;
     const int slot = enemy_get_slot(agent);
     if (slot >= 0 && slot <= 3)
-      wmtk_ctx_set_arg(ctx, 0, static_cast<uint32_t>(slot));
+      gmp_set_slot_arg(ctx, static_cast<uint32_t>(slot));
     return WMTK_ACT_PASS;
+  }
   }
   return WMTK_ACT_PASS;
 }
@@ -695,6 +810,8 @@ int gmp_bind(WmtkHookCtx *ctx) {
 // RTC capture entry hooks fire on the volume thread, so they only touch
 // the state block. Every player entry captures a pending slot for Start.
 int rtc_capture(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
@@ -717,6 +834,8 @@ int rtc_capture(WmtkHookCtx *ctx) {
 
 // RTC Start latch: C handler because Start may run inside a Lua coroutine
 int rtc_start_latch(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   auto *blk = state_block("rtc", 256);
   if (blk == nullptr)
     return WMTK_ACT_PASS;
@@ -738,6 +857,10 @@ int rtc_start_latch(WmtkHookCtx *ctx) {
       read_u32(ctx->ecx + 0x68, handle) && handle != 0)
     scripted = resolve_handle(lvl, &handle);
   write_u32(reinterpret_cast<uintptr_t>(blk) + kRtcScriptedPtr, scripted);
+  // Start body may dispatch GTM camera bind before Lua on_frame runs;
+  // force the RTC viewport index before Start body executes
+  if (scripted != 0 && blk[kRtcValid] != 0 && blk[kRtcIdx] <= 3)
+    write_u32(scripted + 0x20, blk[kRtcIdx]);
   return WMTK_ACT_PASS;
 }
 
@@ -786,11 +909,25 @@ struct CamVisData {
   uint32_t cam;
   float dir[3];
 };
+static_assert(sizeof(CamVisData) == 16, "cam vis data size mismatch");
 
-bool cam_vis_for_slot(void *lvl, uint32_t world, int idx, CamVisData &out) {
+// Per-vfunc_13-call cache: hook fires per generator, camera data is built
+// once by the engine before the loop and is constant for the whole call
+struct DummyGenCallCache {
+  uint32_t dg = 0;
+  uint32_t gens = 0;
+  bool world_tried = false;
+  void *lvl = nullptr;
+  uint32_t count = 0;
   uint32_t cam_array = 0;
-  if (!read_u32(static_cast<uintptr_t>(world) + 0x118, cam_array) ||
-      cam_array == 0)
+  CamVisData slots[4]{};
+  uint32_t slot_tried = 0;
+  uint32_t slot_ok = 0;
+};
+thread_local DummyGenCallCache g_dg_call;
+
+bool cam_vis_for_slot(void *lvl, uint32_t cam_array, int idx, CamVisData &out) {
+  if (cam_array == 0)
     return false;
   const uint32_t agent =
       resolve_handle(lvl, as_handle_ptr(cam_array + idx * 4));
@@ -815,11 +952,15 @@ bool cam_vis_for_slot(void *lvl, uint32_t world, int idx, CamVisData &out) {
   uint32_t comp = 0;
   if (!read_u32(node + 0x130, comp) || comp == 0)
     return false;
-  float tx, ty, tz, px, py, pz;
-  if (!read_f32(comp + 0x574, tx) || !read_f32(comp + 0x578, ty) ||
-      !read_f32(comp + 0x57c, tz) || !read_f32(comp + 0x580, px) ||
-      !read_f32(comp + 0x584, py) || !read_f32(comp + 0x588, pz))
+  float vec[6] = {};
+  if (!read_bytes(comp + 0x574, vec, sizeof(vec)))
     return false;
+  const float tx = vec[0];
+  const float ty = vec[1];
+  const float tz = vec[2];
+  const float px = vec[3];
+  const float py = vec[4];
+  const float pz = vec[5];
   float dx = tx - px;
   float dy = ty - py;
   float dz = tz - pz;
@@ -907,10 +1048,35 @@ int minimap_other(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
-int dummygen_vis(WmtkHookCtx *ctx) {
-  uint32_t gens = 0;
-  if (!read_u32(static_cast<uintptr_t>(ctx->edi) + 0x30, gens))
+// Camera-0 node read in DummyGenerator_G::vfunc_13: native derefs the
+// resolved node without a null check; cutscene/as-P2 camera changes can
+// leave the camera engine node handle invalid -> skip generator update
+int dummygen_cam0_node(WmtkHookCtx *ctx) {
+  if (ctx->eax < 0x10000) {
+    ctx->eax = 0;
     return WMTK_ACT_PASS;
+  }
+  uint32_t comp = 0;
+  ctx->eax =
+      read_u32(static_cast<uintptr_t>(ctx->eax) + 0x130, comp) ? comp : 0;
+  return WMTK_ACT_PASS;
+}
+
+int dummygen_vis(WmtkHookCtx *ctx) {
+  const uint32_t dg = ctx->edi;
+  DummyGenCallCache &cache = g_dg_call;
+  // ebp is the generator loop index (0 on first iteration) and resets the
+  // per-call cache; dg mismatch guards re-entrant/other instances
+  if (ctx->ebp == 0 || cache.dg != dg) {
+    cache = DummyGenCallCache{};
+    cache.dg = dg;
+  }
+  uint32_t gens = cache.gens;
+  if (gens == 0) {
+    if (!read_u32(static_cast<uintptr_t>(dg) + 0x30, gens))
+      return WMTK_ACT_PASS;
+    cache.gens = gens;
+  }
   ctx->edx = gens;
   uint32_t gen = 0;
   if (!read_u32(static_cast<uintptr_t>(gens) + ctx->ebp * 4, gen)) {
@@ -920,27 +1086,45 @@ int dummygen_vis(WmtkHookCtx *ctx) {
   ctx->esi = gen;
   if (gen == 0)
     return WMTK_ACT_PASS;
-  void *lvl = global_object("level");
-  if (lvl == nullptr || g_resolve_handle == nullptr ||
-      g_dummy_visible == nullptr)
+  // gen header: +0x34 creature handle, +0x3c state; only states 1/2 reach
+  // the engine visibility test, all other states need no camera work
+  struct GenHeader {
+    uint32_t handle;
+    uint32_t field_38;
+    uint32_t state;
+  };
+  GenHeader hdr{};
+  if (!read_bytes(static_cast<uintptr_t>(gen) + 0x34, &hdr, sizeof(hdr)))
     return WMTK_ACT_PASS;
-  const uint32_t dg = ctx->edi;
-  const uint32_t world = resolve_handle(lvl, as_handle_ptr(dg + 0x28));
-  if (world == 0)
+  if (hdr.state != 1 && hdr.state != 2)
     return WMTK_ACT_PASS;
-  uint32_t count = 0;
-  if (!read_u32(static_cast<uintptr_t>(world) + 0x164, count) || count < 2)
+  if (g_resolve_handle == nullptr || g_dummy_visible == nullptr)
     return WMTK_ACT_PASS;
-  if (count > 4)
-    count = 4;
-  uint32_t state = 0;
-  if (!read_u32(static_cast<uintptr_t>(gen) + 0x3c, state))
+  if (!cache.world_tried) {
+    cache.world_tried = true;
+    cache.lvl = global_object("level");
+    if (cache.lvl == nullptr)
+      return WMTK_ACT_PASS;
+    const uint32_t world = resolve_handle(cache.lvl, as_handle_ptr(dg + 0x28));
+    if (world == 0)
+      return WMTK_ACT_PASS;
+    // one read covering cam_array (+0x118) and player count (+0x164)
+    uint8_t wbuf[0x50] = {};
+    if (!read_bytes(static_cast<uintptr_t>(world) + 0x118, wbuf, sizeof(wbuf)))
+      return WMTK_ACT_PASS;
+    std::memcpy(&cache.cam_array, wbuf, sizeof(cache.cam_array));
+    uint32_t count = 0;
+    std::memcpy(&count, wbuf + 0x4c, sizeof(count));
+    cache.count = count > 4 ? 4 : count;
+  }
+  if (cache.count < 2 || cache.cam_array == 0)
     return WMTK_ACT_PASS;
+  void *lvl = cache.lvl;
   uint32_t pos = 0;
-  if (state == 1) {
+  if (hdr.state == 1) {
     pos = gen + 0x8;
-  } else if (state == 2) {
-    const uint32_t v1 = resolve_handle(lvl, as_handle_ptr(gen + 0x34));
+  } else {
+    const uint32_t v1 = resolve_handle(lvl, &hdr.handle);
     if (v1 == 0)
       return WMTK_ACT_PASS;
     const uint32_t v2 = resolve_handle(lvl, as_handle_ptr(v1 + 0x54));
@@ -950,8 +1134,6 @@ int dummygen_vis(WmtkHookCtx *ctx) {
     if (!read_u32(static_cast<uintptr_t>(v2) + 0x78, node) || node == 0)
       return WMTK_ACT_PASS;
     pos = node + 0x30;
-  } else {
-    return WMTK_ACT_PASS;
   }
   const uint32_t frame = ctx->orig_esp;
   const uint32_t shelf = frame + 0x28;
@@ -962,27 +1144,37 @@ int dummygen_vis(WmtkHookCtx *ctx) {
                        pos, shelf, out_ptr) &
        0xff) != 0)
     return WMTK_ACT_PASS;
-  for (uint32_t i = 1; i < count; ++i) {
-    CamVisData cd{};
-    if (!cam_vis_for_slot(lvl, world, static_cast<int>(i), cd))
-      continue;
+  for (uint32_t i = 1; i < cache.count; ++i) {
+    const uint32_t bit = 1u << i;
+    CamVisData *cd = nullptr;
+    if ((cache.slot_tried & bit) != 0) {
+      if ((cache.slot_ok & bit) == 0)
+        continue;
+      cd = &cache.slots[i];
+    } else {
+      cache.slot_tried |= bit;
+      if (!cam_vis_for_slot(lvl, cache.cam_array, static_cast<int>(i),
+                            cache.slots[i]))
+        continue;
+      cache.slot_ok |= bit;
+      cd = &cache.slots[i];
+    }
     const uint32_t data_ptr =
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cd));
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cd));
     if ((g_dummy_visible(reinterpret_cast<void *>(static_cast<uintptr_t>(gen)),
                          pos, data_ptr, out_ptr) &
          0xff) == 0)
       continue;
-    write_u32(frame + 0x28, cd.cam);
-    write_f32(frame + 0x2c, cd.dir[0]);
-    write_f32(frame + 0x30, cd.dir[1]);
-    write_f32(frame + 0x34, cd.dir[2]);
+    write_bytes(frame + 0x28, cd, sizeof(*cd));
     break;
   }
   return WMTK_ACT_PASS;
 }
 
 int cam_clear_unsetup(WmtkHookCtx *ctx) {
-  auto *panel = state_block("p2panel", 64);
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
+  auto *panel = panel_block_ptr();
   if (panel == nullptr)
     return WMTK_ACT_PASS;
   auto *own = owner_block();
@@ -1138,6 +1330,8 @@ int charm_enter(WmtkHookCtx *ctx) {
                                  0xff)
                               : 0;
   ctx->eax = active;
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   const int slot = charm_slot(agent);
   if (slot < 0)
     return WMTK_ACT_PASS;
@@ -1183,6 +1377,8 @@ int charm_enter(WmtkHookCtx *ctx) {
 }
 
 int charm_exit(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
   const uint32_t agent = ctx->esi;
   const int slot = charm_slot(agent);
   if (slot < 0)
@@ -1234,6 +1430,75 @@ int charm_exit(WmtkHookCtx *ctx) {
     charm_hud_hide(st, slot);
     charm_set_owner(st, -1);
   }
+  return WMTK_ACT_PASS;
+}
+
+// Enemy state node resolve helper (sub_619ac0): resolves the state owner's
+// scene node via move agent+0x20 handle and the node array. Seen crashing
+// with the handle already released (GetPtr returns 0 -> read [0+0xb8]) when
+// a state FirstFrameInState runs on a stale enemy; fall back to the agent's
+// wrapper node instead of crashing and re-run the same lookups otherwise
+int enemy_state_node(WmtkHookCtx *ctx) {
+  const uint32_t state = ctx->ecx;
+  uint32_t result = 0;
+  uint32_t agent = 0;
+  void *lvl = level_ptr();
+  bool fallback = false;
+  if (lvl != nullptr && g_resolve_handle != nullptr &&
+      read_u32(state + 0x10, agent) && agent >= 0x10000) {
+    uint32_t vt = 0;
+    uint32_t fn = 0;
+    if (read_u32(agent, vt) && vt >= 0x10000 && read_u32(vt + 0xa0, fn) &&
+        fn != 0) {
+      typedef uint32_t (*CellPtrFn)(void *, uint32_t) WMTK_COOP_THISCALL;
+      const uint32_t cell = reinterpret_cast<CellPtrFn>(static_cast<uintptr_t>(
+          fn))(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)), 0);
+      if (cell >= 0x10000) {
+        const uint32_t obj = resolve_handle(lvl, as_handle_ptr(cell));
+        if (obj != 0) {
+          const uintptr_t mgr_var = runtime_of_pref(0x92e744);
+          uint32_t mgr = 0;
+          uint32_t arr = 0;
+          uint16_t raw = 0;
+          if (mgr_var != 0 && read_u32(mgr_var, mgr) && mgr != 0 &&
+              read_u32(mgr + 8, arr) && arr != 0 &&
+              read_bytes(obj + 0xb8, &raw, sizeof(raw))) {
+            const int32_t idx = static_cast<int16_t>(raw);
+            result = resolve_handle(
+                lvl, as_handle_ptr(arr + static_cast<uint32_t>(idx * 4)));
+          }
+        }
+      }
+    }
+    if (result == 0) {
+      // handle released/stale: use the move agent's scene wrapper node
+      uint32_t wrapper = 0;
+      uint32_t node = 0;
+      if (read_u32(agent + 0x4a8, wrapper) && wrapper >= 0x10000 &&
+          read_u32(wrapper + 0x78, node) && node >= 0x10000) {
+        result = node;
+      }
+      fallback = true;
+    }
+  }
+  if (result == 0) {
+    static uint8_t *fake = nullptr;
+    if (fake == nullptr)
+      fake = state_block("enemynode", 256);
+    result = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(fake));
+    fallback = true;
+  }
+  if (fallback) {
+    static thread_local int warned = 0;
+    if (warned < 4) {
+      ++warned;
+      log_warn("wmtk.coop: enemy_state_node fallback state=0x%X agent=0x%X "
+               "result=0x%X",
+               state, agent, result);
+    }
+  }
+  ctx->ret_lo = result;
+  ctx->action = WMTK_ACT_EXIT;
   return WMTK_ACT_PASS;
 }
 
@@ -1308,36 +1573,58 @@ void register_handlers() {
       0x620a95, 0x620b82, 0x620c35, 0x6211c9, 0x621269, 0x6213ea, 0x621d4c,
       0x6224cb, 0x622c19, 0x622d38, 0x623c31,
   };
-  g_gwants = resolve_sorted(kGwantsPref, std::size(kGwantsPref));
-  g_lsaves = resolve_sorted(kLSavesPref, std::size(kLSavesPref));
-  g_rtcs = resolve_sorted(kRtcsPref, std::size(kRtcsPref));
-  g_enemy_gmp = resolve_sorted(kEnemyGmpPref, std::size(kEnemyGmpPref));
-  g_gmp_rules.clear();
-  auto add_rule = [](uint32_t pref, OwnerReg reg, bool by_vol = false) {
-    g_gmp_rules.push_back({runtime_of_pref(pref), reg, by_vol});
+  struct BindRule {
+    uint32_t pref;
+    OwnerReg reg;
+    bool by_vol;
   };
-  add_rule(0x6d6aa1, OwnerReg::Esi);
-  add_rule(0x6d9a16, OwnerReg::Esi);
-  add_rule(0x6d9a8b, OwnerReg::EsiMinus54, true);
-  add_rule(0x6e3628, OwnerReg::Tls);
-  add_rule(0x6e38d0, OwnerReg::Esi);
-  add_rule(0x6e3a65, OwnerReg::Ebx);
-  add_rule(0x6e3aef, OwnerReg::Tls);
-  add_rule(0x6e3b05, OwnerReg::Tls);
-  add_rule(0x6e3b3f, OwnerReg::Tls);
-  add_rule(0x6e7db0, OwnerReg::EsiMinus3dc);
-  add_rule(0x6eb4e1, OwnerReg::Esi);
-  add_rule(0x6ebf62, OwnerReg::Ebx);
-  add_rule(0x6ec021, OwnerReg::Edi);
-  add_rule(0x6ec8c1, OwnerReg::Esi);
-  add_rule(0x6ed347, OwnerReg::Esi);
-  add_rule(0x6ed996, OwnerReg::Edi);
-  add_rule(0x6f08c7, OwnerReg::Esi);
-  add_rule(0x6f1a07, OwnerReg::Esi);
-  add_rule(0x6f1a7e, OwnerReg::Tls);
-  add_rule(0x6fee23, OwnerReg::Esi);
-  add_rule(0x7003a4, OwnerReg::Esi);
-  add_rule(0x700c07, OwnerReg::Esi);
+  static constexpr BindRule kBindRules[] = {
+      {0x6d6aa1, OwnerReg::Esi, false},
+      {0x6d9a16, OwnerReg::Esi, false},
+      {0x6d9a8b, OwnerReg::EsiMinus54, true},
+      {0x6e3628, OwnerReg::Tls, false},
+      {0x6e38d0, OwnerReg::Esi, false},
+      {0x6e3a65, OwnerReg::Ebx, false},
+      {0x6e3aef, OwnerReg::Tls, false},
+      {0x6e3b05, OwnerReg::Tls, false},
+      {0x6e3b3f, OwnerReg::Tls, false},
+      {0x6e7db0, OwnerReg::EsiMinus3dc, false},
+      {0x6eb4e1, OwnerReg::Esi, false},
+      {0x6ebf62, OwnerReg::Ebx, false},
+      {0x6ec021, OwnerReg::Edi, false},
+      {0x6ec8c1, OwnerReg::Esi, false},
+      {0x6ed347, OwnerReg::Esi, false},
+      {0x6ed996, OwnerReg::Edi, false},
+      {0x6f08c7, OwnerReg::Esi, false},
+      {0x6f1a07, OwnerReg::Esi, false},
+      {0x6f1a7e, OwnerReg::Tls, false},
+      {0x6fee23, OwnerReg::Esi, false},
+      {0x7003a4, OwnerReg::Esi, false},
+      {0x700c07, OwnerReg::Esi, false},
+  };
+  auto rule_for = [](uint32_t pref) {
+    for (const auto &r : kBindRules)
+      if (r.pref == pref)
+        return r;
+    return BindRule{0, OwnerReg::None, false};
+  };
+  g_gmp_binds.clear();
+  auto push_kind = [&rule_for](const uint32_t *prefs, size_t n,
+                               GmpBindKind kind) {
+    for (size_t i = 0; i < n; ++i) {
+      const BindRule r = kind == GmpBindKind::Want || kind == GmpBindKind::Saved
+                             ? rule_for(prefs[i])
+                             : BindRule{0, OwnerReg::None, false};
+      g_gmp_binds.push_back({runtime_of_pref(prefs[i]), kind, r.reg, r.by_vol});
+    }
+  };
+  push_kind(kGwantsPref, std::size(kGwantsPref), GmpBindKind::Want);
+  push_kind(kLSavesPref, std::size(kLSavesPref), GmpBindKind::Saved);
+  push_kind(kRtcsPref, std::size(kRtcsPref), GmpBindKind::Rtc);
+  push_kind(kEnemyGmpPref, std::size(kEnemyGmpPref), GmpBindKind::Enemy);
+  std::sort(
+      g_gmp_binds.begin(), g_gmp_binds.end(),
+      [](const GmpBindEntry &a, const GmpBindEntry &b) { return a.ra < b.ra; });
   g_leveltrans_ret = runtime_of_pref(0x6c51c1);
   g_api->register_c("gmp_bind", &gmp_bind);
   g_api->register_c("p2_tpl_capture", &p2_tpl_capture);
@@ -1348,11 +1635,13 @@ void register_handlers() {
   g_api->register_c("rtc_start_latch", &rtc_start_latch);
   g_api->register_c("cam_clear_unsetup", &cam_clear_unsetup);
   g_api->register_c("dummygen_vis", &dummygen_vis);
+  g_api->register_c("dummygen_cam0_node", &dummygen_cam0_node);
   g_api->register_c("enemy_ctx_enter", &enemy_ctx_enter);
   g_api->register_c("enemy_ctx_leave", &enemy_ctx_leave);
   g_api->register_c("enemy_state_ctx_enter", &enemy_state_ctx_enter);
   g_api->register_c("enemy_target_ptr_626340", &enemy_target_ptr_626340);
   g_api->register_c("enemy_target_ptr_6263e0", &enemy_target_ptr_6263e0);
+  g_api->register_c("enemy_state_node", &enemy_state_node);
   g_api->register_c("charm_enter", &charm_enter);
   g_api->register_c("charm_exit", &charm_exit);
   g_api->register_c("minimap_other", &minimap_other);

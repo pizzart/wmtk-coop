@@ -122,10 +122,11 @@ function coop.start()
 		exec(cmd)
 		wait_mp_loaded(S.player_count_setup)
 		exec("SetSPLIT")
+		exec("SetSplitType "..tostring(S.player_count_setup))
 		const x, y, z = wmtk.get_position(0)
 		if x != nil then
-			for i in ipairs(S.char_ids) do
-				coop.teleport(x + 1, y, z, i - 1, true)
+		for i = 0, S.player_count_setup - 1 do
+				coop.teleport(x + 1, y, z, i, true)
 			end
 		end
 		const gd = wmtk.g.game_data()

@@ -6,8 +6,6 @@
 #   ./deploy.sh
 #   WMTK_GAME_DIR=/path/to/WALL-E ./deploy.sh
 #   WMTK_COOP_BUILD_DIR=build-other ./deploy.sh
-#
-# WMTK_GAME_DIR can also be set in .env next to this script.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,14 +59,14 @@ for MOD_SRC in src/*/; do
   fi
 
   LUA_FILES=("$MOD_SRC"/lua/*.lua)
-  if (( ${#LUA_FILES[@]} > 0 )); then
+  if ((${#LUA_FILES[@]} > 0)); then
     mkdir -p "$MOD_OUT"
     cp -f "${LUA_FILES[@]}" "$MOD_OUT/"
     echo "  $MOD_OUT/*.lua"
     DEPLOYED=1
   fi
 
-  if (( DEPLOYED == 0 )); then
+  if ((DEPLOYED == 0)); then
     echo "warning: $MOD_SRC has no cpp/ or lua/ files; skipped" >&2
   fi
 done
