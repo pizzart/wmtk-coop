@@ -10,6 +10,10 @@
 #include <wmtk/mixin_api.h>
 #include <wmtk/mod_api.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -118,12 +122,12 @@ typedef uint32_t (*NbFn)();
 typedef uint32_t(WMTK_COOP_THISCALL *IsDeadFn)(void *, int);
 typedef void(WMTK_COOP_THISCALL *FacingFn)(void *, float *);
 typedef void(WMTK_COOP_THISCALL *FastPtrsFn)(void *);
-typedef uint32_t(WMTK_COOP_THISCALL *ResolveHandleFn)(void *,
-                                                       const uint32_t *);
+typedef uint32_t(WMTK_COOP_THISCALL *ResolveHandleFn)(void *, const uint32_t *);
 typedef uint32_t(WMTK_COOP_THISCALL *Slot34Fn)(void *, int);
 typedef uint32_t(WMTK_COOP_THISCALL *GetCameraNodeFn)(void *);
+typedef float(WMTK_COOP_THISCALL *BotRangeFn)(void *, uint32_t);
 typedef uint32_t(WMTK_COOP_THISCALL *DummyGenVisibleFn)(void *, uint32_t,
-                                                         uint32_t, uint32_t);
+                                                        uint32_t, uint32_t);
 typedef uint32_t(WMTK_COOP_THISCALL *MusicGetFn)(void *);
 typedef uint32_t(WMTK_COOP_THISCALL *IsMusicActiveFn)(void *);
 typedef uint32_t(WMTK_COOP_THISCALL *GetMusicIdFn)(void *, int);
@@ -131,8 +135,7 @@ typedef void(WMTK_COOP_THISCALL *DialogWindowFn)(void *);
 typedef void *(WMTK_COOP_THISCALL *MapItemCtorFn)(void *, const float *,
                                                   uint32_t, uint32_t);
 typedef void(WMTK_COOP_THISCALL *MapItemVecFn)(void *, const float *);
-typedef void(WMTK_COOP_THISCALL *MapDrawFn)(void *, void *, uint32_t,
-                                            uint32_t);
+typedef void(WMTK_COOP_THISCALL *MapDrawFn)(void *, void *, uint32_t, uint32_t);
 
 GmpFn g_gmp = nullptr;
 NbFn g_nb = nullptr;
@@ -142,6 +145,8 @@ FastPtrsFn g_fastptr = nullptr;
 ResolveHandleFn g_resolve_handle = nullptr;
 GetCameraNodeFn g_get_camera_node = nullptr;
 DummyGenVisibleFn g_dummy_visible = nullptr;
+BotRangeFn g_bot_range = nullptr;
+uint32_t g_command_state_get = 0;
 GetMusicIdFn g_get_music_id = nullptr;
 IsMusicActiveFn g_is_music_active = nullptr;
 DialogWindowFn g_show_window = nullptr;
@@ -439,16 +444,8 @@ bool enemy_agent_pos(uint32_t agent, float out[3]) {
   return read_bytes(node + 0x30, out, 3 * sizeof(float));
 }
 
-bool enemy_rtc_slot(int slot) {
-  auto *rtc = rtc_block_ptr();
-  return rtc != nullptr && rtc[kRtcValid] != 0 && rtc[kRtcLocked] != 0 &&
-         rtc[kRtcIdx] == slot;
-}
-
 bool enemy_player_valid(int slot, uint32_t &mid, float pos[3]) {
   if (g_gmp == nullptr || g_is_dead == nullptr || slot < 0 || slot > 3)
-    return false;
-  if (enemy_rtc_slot(slot))
     return false;
   void *gd = game_data_ptr();
   if (gd == nullptr)
@@ -467,6 +464,9 @@ bool enemy_player_valid(int slot, uint32_t &mid, float pos[3]) {
 // Player count fetched once at ctx_enter; GetNbPlayer resolves the world
 // handle array, so avoid calling it per GetMainPlayer override
 int enemy_nb() { return mp_count(); }
+
+// Forward declare charm state accessor (definition later in charm section)
+CharmState *charm_block();
 
 int enemy_select_target(uint32_t agent, float out_pos[3]) {
   EnemyTargetEntry *entry = enemy_tgt_find(agent, true);
@@ -512,11 +512,67 @@ int enemy_select_target(uint32_t agent, float out_pos[3]) {
   int nb = enemy_nb();
   if (nb > 4)
     nb = 4;
+
+  // Charm mode has bot-enemy priority: only actively participating charm
+  // players enter the candidate pool. One player -> that player; two ->
+  // nearest/front among charm participants. This supersedes sticky and
+  // normal nearest/front hysteresis, so it follows music ownership.
+  CharmState *charm = charm_block();
+  bool charm_active[4] = {};
+  int charm_count = 0;
+  if (charm != nullptr) {
+    for (int slot = 0; slot < nb; ++slot) {
+      if (charm->participating[slot] != 0) {
+        charm_active[slot] = true;
+        ++charm_count;
+      }
+    }
+  }
+
   for (int slot = 0; slot < nb; ++slot) {
     uint32_t mid = 0;
     float ppos[3] = {};
     if (!enemy_player_valid(slot, mid, ppos))
       continue;
+    if (charm_count > 0) {
+      if (!charm_active[slot])
+        continue;
+      // sub_620c00 normal bot follow gate: player charm flag
+      uint32_t player_move = 0;
+      uint32_t charm_flag = 0;
+      if (read_u32(static_cast<uintptr_t>(mid) + 0x84, player_move) &&
+          player_move != 0)
+        read_bytes(static_cast<uintptr_t>(player_move) + 0xdbc, &charm_flag, 1);
+      if (charm_flag == 0)
+        continue;
+
+      // state object = CreaturesMove_G::GetCurrentCommandState(agent)
+      // range getter = state_vtable[0x40](state,0)
+      uint32_t state = 0;
+      if (g_command_state_get != 0) {
+        typedef uint32_t(WMTK_COOP_THISCALL * GetStateFn)(void *);
+        state = reinterpret_cast<GetStateFn>(g_command_state_get)(
+            reinterpret_cast<void *>(static_cast<uintptr_t>(agent)));
+      }
+      if (state != 0) {
+        uint32_t vt = 0;
+        uint32_t range_fn_pref = 0;
+        if (read_u32(static_cast<uintptr_t>(state), vt) && vt != 0 &&
+            read_u32(static_cast<uintptr_t>(vt) + 0x40, range_fn_pref) &&
+            range_fn_pref != 0) {
+          g_bot_range = reinterpret_cast<BotRangeFn>(
+              static_cast<uintptr_t>(range_fn_pref));
+          float range = g_bot_range(
+              reinterpret_cast<void *>(static_cast<uintptr_t>(state)), 0);
+          float dx0 = ppos[0] - epos[0];
+          float dy0 = ppos[1] - epos[1];
+          float dz0 = ppos[2] - epos[2];
+          float dist2 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+          if (range >= 0.0f && dist2 > range * range)
+            continue;
+        }
+      }
+    }
     float dx = ppos[0] - epos[0];
     float dy = ppos[1] - epos[1];
     float dz = ppos[2] - epos[2];
@@ -547,15 +603,22 @@ int enemy_select_target(uint32_t agent, float out_pos[3]) {
     if (cands[i].score < cands[best].score)
       best = i;
   int chosen = best;
+  // Sticky only if it truly is a better/local candidate. RTC must never
+  // exclude P1/P2: P1 remains eligible immediately after P2 exits RTC.
+  // Reset sticky entry when the player is no longer in the candidate set.
+  bool sticky_present = false;
   if (entry->slot <= 3) {
     for (int i = 0; i < count; ++i) {
       if (static_cast<uint32_t>(cands[i].slot) == entry->slot) {
+        sticky_present = true;
         if (cands[i].score <= cands[best].score * 1.25f + 0.5f)
           chosen = i;
         break;
       }
     }
   }
+  if (!sticky_present)
+    entry->slot = 0xffffffffu;
   uint32_t pawn = 0;
   read_u32(agent + 0x4a4, pawn);
   entry->pawn = pawn;
@@ -831,6 +894,27 @@ int rtc_capture(WmtkHookCtx *ctx) {
 }
 
 // RTC Start latch: C handler because Start may run inside a Lua coroutine
+uint32_t camobj_of(uint32_t idx);
+
+int rtc_camera_end_clear(WmtkHookCtx *ctx) {
+  (void)ctx;
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
+  auto *rtc = rtc_block_ptr();
+  if (rtc == nullptr || rtc[kRtcValid] == 0 || rtc[kRtcIdx] > 3)
+    return WMTK_ACT_PASS;
+  const uint32_t cam = camobj_of(rtc[kRtcIdx]);
+  if (cam != 0) {
+    write_u32(cam + 0xd4, 0xd);
+    write_u32(cam + 0xd8, 0);
+    write_u8(cam + 0xdc, 0);
+    write_u32(cam + 0x4e0, 0);
+    write_u32(cam + 0x4e4, 0);
+    write_u32(cam + 0x4ec, 0);
+  }
+  return WMTK_ACT_PASS;
+}
+
 int rtc_start_latch(WmtkHookCtx *ctx) {
   if (mp_count() < 2)
     return WMTK_ACT_PASS;
@@ -914,6 +998,8 @@ static_assert(sizeof(CamVisData) == 16, "cam vis data size mismatch");
 struct DummyGenCallCache {
   uint32_t dg = 0;
   uint32_t gens = 0;
+  bool mp_tried = false;
+  bool mp = false;
   bool world_tried = false;
   void *lvl = nullptr;
   uint32_t count = 0;
@@ -921,6 +1007,12 @@ struct DummyGenCallCache {
   CamVisData slots[4]{};
   uint32_t slot_tried = 0;
   uint32_t slot_ok = 0;
+  // Native camera-0 frame saved at cache reset; restored per generator
+  // because a previous generator's slot-camera write pollutes the frame
+  // for all later generators in the same vfunc_13 call (P1-only spawns
+  // after the first P2-visible generator never tested camera 0)
+  CamVisData cam0_frame{};
+  bool cam0_saved = false;
 };
 thread_local DummyGenCallCache g_dg_call;
 
@@ -993,6 +1085,222 @@ struct MapItem {
 };
 static_assert(sizeof(MapItem) == 0x40, "map item size mismatch");
 
+// Wrapper owner slot for the map currently being drawn/updated. Native
+// active-volume lookup sub_6cbb30 always passes ecx=0, so P2 maps used
+// P1's MapVolume (level part + projection culling). Head hooks on the
+// wrapper entry points set this TLS slot; the volume hook overrides ecx.
+thread_local int g_map_owner_slot = -1;
+thread_local uint32_t g_map_last_wrapper = 0;
+thread_local uint32_t g_map_last_dialog = 0;
+thread_local int g_map_last_slot = -1;
+
+// dialog = wrapper+0x10; igp = dialog+0x7c; slot = igp+0x1294
+int minimap_slot_for_wrapper(uint32_t wrapper) {
+  if (wrapper == 0)
+    return -1;
+  uint32_t dialog = 0;
+  if (!read_u32(static_cast<uintptr_t>(wrapper) + 0x10, dialog) || dialog == 0)
+    return -1;
+  if (wrapper == g_map_last_wrapper && dialog == g_map_last_dialog)
+    return g_map_last_slot;
+  int slot = -1;
+  uint32_t igp = 0;
+  if (read_u32(static_cast<uintptr_t>(dialog) + 0x7c, igp) && igp != 0) {
+    uint32_t idx = 0;
+    if (read_u32(static_cast<uintptr_t>(igp) + 0x1294, idx) && idx <= 3)
+      slot = static_cast<int>(idx);
+  }
+  if (slot < 0 && g_gmp != nullptr && g_resolve_handle != nullptr &&
+      mp_count() >= 2) {
+    void *gd = game_data_ptr();
+    void *hm = level_ptr();
+    if (gd != nullptr && hm != nullptr) {
+      const int nb = mp_count() > 4 ? 4 : mp_count();
+      for (int i = 0; i < nb; ++i) {
+        const uint32_t mid = g_gmp(gd, i);
+        if (mid == 0)
+          continue;
+        const uint32_t igp2 = resolve_handle(hm, as_handle_ptr(mid + 0xf8));
+        uint32_t arr = 0;
+        uint32_t dlg = 0;
+        if (igp2 == 0 || !read_u32(static_cast<uintptr_t>(igp2) + 0x9c, arr) ||
+            arr == 0 || !read_u32(static_cast<uintptr_t>(arr), dlg))
+          continue;
+        if (dlg == dialog) {
+          slot = i;
+          break;
+        }
+      }
+    }
+  }
+  g_map_last_wrapper = wrapper;
+  g_map_last_dialog = dialog;
+  g_map_last_slot = slot;
+  return slot;
+}
+
+uint32_t minimap_wrapper_for_slot(int slot) {
+  if (slot < 0 || slot > 3 || g_gmp == nullptr || g_resolve_handle == nullptr)
+    return 0;
+  void *gd = game_data_ptr();
+  void *hm = level_ptr();
+  if (gd == nullptr || hm == nullptr)
+    return 0;
+  const uint32_t mid = g_gmp(gd, slot);
+  if (mid == 0)
+    return 0;
+  const uint32_t igp = resolve_handle(hm, as_handle_ptr(mid + 0xf8));
+  uint32_t arr = 0;
+  uint32_t dialog = 0;
+  uint32_t wrapper = 0;
+  if (igp == 0 || !read_u32(static_cast<uintptr_t>(igp) + 0x9c, arr) ||
+      arr == 0 || !read_u32(static_cast<uintptr_t>(arr), dialog) ||
+      dialog == 0 || !read_u32(static_cast<uintptr_t>(dialog) + 0x90, wrapper))
+    return 0;
+  return wrapper;
+}
+
+int minimap_owner_set_wrapper(WmtkHookCtx *ctx) {
+  g_map_owner_slot = mp_count() >= 2 ? minimap_slot_for_wrapper(ctx->ecx) : -1;
+  return WMTK_ACT_PASS;
+}
+
+int minimap_owner_set_arg(WmtkHookCtx *ctx) {
+  g_map_owner_slot =
+      mp_count() >= 2 ? minimap_slot_for_wrapper(wmtk_ctx_arg(ctx, 0)) : -1;
+  return WMTK_ACT_PASS;
+}
+
+int minimap_active_volume(WmtkHookCtx *ctx) {
+  if (g_map_owner_slot >= 0)
+    ctx->ecx = static_cast<uint32_t>(g_map_owner_slot);
+  return WMTK_ACT_PASS;
+}
+
+// Marker bitmap handles live in igp+0xb9c[60], filled by
+// InitAfterSharedLoad only for the global front object; per-player igps
+// stay zeroed, so sub_739530 returns on the null handle for P2+. Copy
+// missing entries from slot 0's igp (cached per igp pair, rechecked via
+// entries 0 and 0x22 against igp reuse after level reload).
+thread_local uint32_t g_map_fill_owner = 0;
+thread_local uint32_t g_map_fill_src = 0;
+thread_local uint32_t g_map_fill_check0 = 0;
+thread_local uint32_t g_map_fill_check22 = 0;
+
+uint32_t minimap_igp_of_wrapper(uint32_t wrapper) {
+  uint32_t dialog = 0;
+  uint32_t igp = 0;
+  if (wrapper == 0 ||
+      !read_u32(static_cast<uintptr_t>(wrapper) + 0x10, dialog) ||
+      dialog == 0 || !read_u32(static_cast<uintptr_t>(dialog) + 0x7c, igp))
+    return 0;
+  return igp;
+}
+
+void minimap_fill_bitmap_handles(uint32_t wrapper) {
+  const uint32_t owner_igp = minimap_igp_of_wrapper(wrapper);
+  if (owner_igp == 0)
+    return;
+  const uint32_t src_wrapper = minimap_wrapper_for_slot(0);
+  const uint32_t src_igp = minimap_igp_of_wrapper(src_wrapper);
+  if (src_igp == 0 || src_igp == owner_igp)
+    return;
+  if (owner_igp == g_map_fill_owner && src_igp == g_map_fill_src &&
+      g_map_fill_check22 != 0) {
+    uint32_t c0 = 0;
+    uint32_t c22 = 0;
+    if (read_u32(static_cast<uintptr_t>(owner_igp) + 0xb9c, c0) &&
+        read_u32(static_cast<uintptr_t>(owner_igp) + 0xb9c + 0x22 * 4, c22) &&
+        c0 == g_map_fill_check0 && c22 == g_map_fill_check22)
+      return;
+  }
+  uint32_t src_arr[60] = {};
+  uint32_t own_arr[60] = {};
+  if (!read_bytes(static_cast<uintptr_t>(src_igp) + 0xb9c, src_arr,
+                  sizeof(src_arr)) ||
+      !read_bytes(static_cast<uintptr_t>(owner_igp) + 0xb9c, own_arr,
+                  sizeof(own_arr)))
+    return;
+  bool changed = false;
+  for (int i = 0; i < 60; ++i) {
+    if (own_arr[i] == 0 && src_arr[i] != 0) {
+      own_arr[i] = src_arr[i];
+      changed = true;
+    }
+  }
+  if (changed)
+    write_bytes(static_cast<uintptr_t>(owner_igp) + 0xb9c, own_arr,
+                sizeof(own_arr));
+  if (own_arr[0x22] != 0) {
+    g_map_fill_owner = owner_igp;
+    g_map_fill_src = src_igp;
+    g_map_fill_check0 = own_arr[0];
+    g_map_fill_check22 = own_arr[0x22];
+  }
+}
+
+bool minimap_list_has_tracked(uint32_t data, uint32_t count, uint32_t tracked) {
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t t = 0;
+    if (read_u32(static_cast<uintptr_t>(data) + i * 0x30 + 0x14, t) &&
+        t == tracked)
+      return true;
+  }
+  return false;
+}
+
+// Stored mission/enemy/goal markers are only added to slot 0's minimap
+// list (callers resolve GetMainPlayer(0)). At list-draw time, also draw
+// slot 0's items against this wrapper (owner volume/projection apply).
+int minimap_mirror(WmtkHookCtx *ctx) {
+  if (mp_count() < 2 || g_map_draw == nullptr)
+    return WMTK_ACT_PASS;
+  const uint32_t wrapper = ctx->ecx;
+  if (wrapper == 0)
+    return WMTK_ACT_PASS;
+  const int owner = minimap_slot_for_wrapper(wrapper);
+  if (owner < 1)
+    return WMTK_ACT_PASS;
+  minimap_fill_bitmap_handles(wrapper);
+  const uint32_t source = minimap_wrapper_for_slot(0);
+  if (source == 0 || source == wrapper)
+    return WMTK_ACT_PASS;
+  uint32_t src_hdr[2] = {0, 0};
+  uint32_t own_hdr[2] = {0, 0};
+  if (!read_bytes(static_cast<uintptr_t>(source) + 4, src_hdr,
+                  sizeof(src_hdr)) ||
+      src_hdr[1] < 0x10000)
+    return WMTK_ACT_PASS;
+  const uint32_t src_count = src_hdr[0] >> 0xe;
+  if (src_count == 0 || src_count > 512)
+    return WMTK_ACT_PASS;
+  uint32_t own_count = 0;
+  uint32_t own_data = 0;
+  if (read_bytes(static_cast<uintptr_t>(wrapper) + 4, own_hdr,
+                 sizeof(own_hdr)) &&
+      own_hdr[1] >= 0x10000) {
+    own_count = own_hdr[0] >> 0xe;
+    if (own_count > 512)
+      own_count = 512;
+    own_data = own_hdr[1];
+  }
+  const uint32_t arg0 = wmtk_ctx_arg(ctx, 0);
+  const uint32_t arg1 = wmtk_ctx_arg(ctx, 1);
+  for (uint32_t i = 0; i < src_count; ++i) {
+    const uint32_t item = src_hdr[1] + i * 0x30;
+    uint32_t tracked = 0;
+    if (!read_u32(static_cast<uintptr_t>(item) + 0x14, tracked))
+      continue;
+    if (tracked != 0 && own_data != 0 &&
+        minimap_list_has_tracked(own_data, own_count, tracked))
+      continue;
+    g_map_draw(reinterpret_cast<void *>(static_cast<uintptr_t>(item)),
+               reinterpret_cast<void *>(static_cast<uintptr_t>(wrapper)), arg0,
+               arg1);
+  }
+  return WMTK_ACT_PASS;
+}
+
 int minimap_other(WmtkHookCtx *ctx) {
   const uint32_t wrapper = ctx->ecx;
   if (wrapper == 0 || g_nb == nullptr || g_gmp == nullptr ||
@@ -1000,13 +1308,16 @@ int minimap_other(WmtkHookCtx *ctx) {
       g_map_item_ctor == nullptr || g_map_item_setvec == nullptr ||
       g_map_draw == nullptr)
     return WMTK_ACT_PASS;
-  const int nb = g_nb();
+  const int nb = mp_count();
   if (nb < 2)
     return WMTK_ACT_PASS;
-  void *gd = global_object("game_data");
-  void *hm = global_object("level");
+  void *gd = game_data_ptr();
+  void *hm = level_ptr();
   if (gd == nullptr || hm == nullptr)
     return WMTK_ACT_PASS;
+  g_map_owner_slot = minimap_slot_for_wrapper(wrapper);
+  if (g_map_owner_slot >= 1)
+    minimap_fill_bitmap_handles(wrapper);
   const uint32_t arg0 = wmtk_ctx_arg(ctx, 0);
   const uint32_t arg1 = wmtk_ctx_arg(ctx, 1);
   const int count = nb > 4 ? 4 : nb;
@@ -1046,6 +1357,76 @@ int minimap_other(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// sub_630500 viewport transform hardcodes viewport 0 (base+4). For
+// marker draws (return addr 0x739729 via ebp frame), select the owner
+// viewport instead: obj = base + 4 + owner*0x1a4 (following add +4).
+void minimap_vp_common(WmtkHookCtx *ctx, bool site2) {
+  uint32_t ret = 0;
+  const bool marker = read_u32(static_cast<uintptr_t>(ctx->ebp) + 4, ret) &&
+                      static_cast<uintptr_t>(ret) == runtime_of_pref(0x739729);
+  const int vp = (marker && g_map_owner_slot >= 1) ? g_map_owner_slot : 0;
+  uint32_t base = 0;
+  read_u32(runtime_of_pref(0x92e73c), base);
+  const uint32_t val = base + static_cast<uint32_t>(vp) * 0x1a4;
+  if (site2)
+    ctx->esi = val;
+  else
+    ctx->edi = val;
+}
+
+int minimap_vp_site1(WmtkHookCtx *ctx) {
+  minimap_vp_common(ctx, false);
+  return WMTK_ACT_PASS;
+}
+
+int minimap_vp_site2(WmtkHookCtx *ctx) {
+  minimap_vp_common(ctx, true);
+  return WMTK_ACT_PASS;
+}
+
+// sub_630500 2D-submit path (drawinfo byte0==0) submits quads in
+// absolute coords with no viewport transform, so P2 markers land on
+// P1's minimap. At the sub_739530 call site, offset rect x by
+// (owner viewport x - viewport0 x) when drawinfo byte0==0 (2D submit).
+int minimap_branch_a_offset(WmtkHookCtx *ctx) {
+  // at=call shift=before: stack arg0 (drawinfo ptr) sits at [orig_esp]
+  uint32_t info = 0;
+  if (!read_u32(static_cast<uintptr_t>(ctx->orig_esp), info) || info == 0)
+    return WMTK_ACT_PASS;
+  if (g_map_owner_slot < 1)
+    return WMTK_ACT_PASS;
+  uint8_t first = 1;
+  read_bytes(info, &first, 1);
+  if (first != 0)
+    return WMTK_ACT_PASS;
+  uint32_t base = 0;
+  if (!read_u32(runtime_of_pref(0x92e73c), base) || base == 0)
+    return WMTK_ACT_PASS;
+  auto vp_x = [](uintptr_t vp, float &out_f) {
+    uint32_t bits = 0;
+    if (!read_u32(vp, bits))
+      return false;
+    out_f = static_cast<float>(static_cast<int32_t>(bits));
+    return true;
+  };
+  float x0 = 0.0f;
+  float x1 = 0.0f;
+  if (!vp_x(static_cast<uintptr_t>(base) + 4, x0) ||
+      !vp_x(static_cast<uintptr_t>(base) + 4 + 0x1a4, x1))
+    return WMTK_ACT_PASS;
+  const float delta = x1 - x0;
+  if (delta == 0.0f)
+    return WMTK_ACT_PASS;
+  float rect_x0 = 0.0f;
+  float rect_x1 = 0.0f;
+  if (!read_f32(static_cast<uintptr_t>(info) + 0x38, rect_x0) ||
+      !read_f32(static_cast<uintptr_t>(info) + 0x40, rect_x1))
+    return WMTK_ACT_PASS;
+  write_f32(static_cast<uintptr_t>(info) + 0x38, rect_x0 + delta);
+  write_f32(static_cast<uintptr_t>(info) + 0x40, rect_x1 + delta);
+  return WMTK_ACT_PASS;
+}
+
 // Camera-0 node read in DummyGenerator_G::vfunc_13: native derefs the
 // resolved node without a null check; cutscene/as-P2 camera changes can
 // leave the camera engine node handle invalid -> skip generator update
@@ -1068,7 +1449,14 @@ int dummygen_vis(WmtkHookCtx *ctx) {
   if (ctx->ebp == 0 || cache.dg != dg) {
     cache = DummyGenCallCache{};
     cache.dg = dg;
+    cache.cam0_saved = read_bytes(ctx->orig_esp + 0x28, &cache.cam0_frame,
+                                  sizeof(cache.cam0_frame));
   }
+  // Restore native camera-0 frame (previous generator may have
+  // overwritten shelf with a slot camera) before any test/pass
+  if (cache.cam0_saved)
+    write_bytes(ctx->orig_esp + 0x28, &cache.cam0_frame,
+                sizeof(cache.cam0_frame));
   uint32_t gens = cache.gens;
   if (gens == 0) {
     if (!read_u32(static_cast<uintptr_t>(dg) + 0x30, gens))
@@ -1083,6 +1471,14 @@ int dummygen_vis(WmtkHookCtx *ctx) {
   }
   ctx->esi = gen;
   if (gen == 0)
+    return WMTK_ACT_PASS;
+  // SP: native camera-0 path only; edx/esi above already replicate the
+  // stolen insns this redirect site consumed. MP check cached per call
+  if (!cache.mp_tried) {
+    cache.mp_tried = true;
+    cache.mp = mp_count() >= 2;
+  }
+  if (!cache.mp)
     return WMTK_ACT_PASS;
   // gen header: +0x34 creature handle, +0x3c state; only states 1/2 reach
   // the engine visibility test, all other states need no camera work
@@ -1374,6 +1770,47 @@ int charm_enter(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+int magnet_reset(WmtkHookCtx *ctx) {
+  // CS_Class_ATTRACTED::vfunc_2 native exits only when move-agent
+  // +0x948 &0x20000 clears. Thrown-cube/RTC teardown can leave it set.
+  uint32_t state = ctx->ecx;
+  uint32_t agent = 0;
+  if (read_u32(static_cast<uintptr_t>(state) + 0x1c, agent) && agent != 0) {
+    uint32_t flags = 0;
+    if (read_u32(static_cast<uintptr_t>(agent) + 0x948, flags))
+      write_u32(static_cast<uintptr_t>(agent) + 0x948, flags & ~0x20000u);
+  }
+  return WMTK_ACT_PASS;
+}
+
+int script_message_queue_guard(WmtkHookCtx *ctx) {
+  // ABC_ScriptManager::GetNewMessage at 0x4B3948:
+  // native pops head[+0x1404], and assumes the stale count[+0x1410]
+  // entry has a non-null message. If a linked-list entry remains with
+  // head null, normalize count to 0 and return through function tail.
+  uint32_t entry = ctx->ecx;
+  if (entry == 0)
+    return WMTK_ACT_PASS;
+  uint32_t head = 0;
+  uint32_t count = 0;
+  const bool has_head = read_u32(static_cast<uintptr_t>(entry) + 0x1404, head);
+  const bool has_count =
+      read_u32(static_cast<uintptr_t>(entry) + 0x1410, count);
+  // Count/head consistency is stronger than head-only: stale count without
+  // a live head, or impossible count, must never fall into GetNewMessage
+  // pop path. Cap matches queue telemetry (normally small, not 65k+).
+  if (has_head && has_count && head >= 0x10000 && count > 0 && count <= 4096) {
+    ctx->eax = head;
+    return WMTK_ACT_PASS;
+  }
+  write_u32(static_cast<uintptr_t>(entry) + 0x1404, 0);
+  write_u32(static_cast<uintptr_t>(entry) + 0x1410, 0);
+  ctx->eax = 0;
+  ctx->action = WMTK_ACT_JUMP;
+  ctx->jump_target = runtime_of_pref(0x4b397c);
+  return WMTK_ACT_PASS;
+}
+
 int charm_exit(WmtkHookCtx *ctx) {
   if (mp_count() < 2)
     return WMTK_ACT_PASS;
@@ -1448,7 +1885,7 @@ int enemy_state_node(WmtkHookCtx *ctx) {
     uint32_t fn = 0;
     if (read_u32(agent, vt) && vt >= 0x10000 && read_u32(vt + 0xa0, fn) &&
         fn != 0) {
-      typedef uint32_t(WMTK_COOP_THISCALL *CellPtrFn)(void *, uint32_t);
+      typedef uint32_t(WMTK_COOP_THISCALL * CellPtrFn)(void *, uint32_t);
       const uint32_t cell = reinterpret_cast<CellPtrFn>(static_cast<uintptr_t>(
           fn))(reinterpret_cast<void *>(static_cast<uintptr_t>(agent)), 0);
       if (cell >= 0x10000) {
@@ -1515,6 +1952,7 @@ void init_runtime() {
   g_camera_slot34 = g_api->resolve_va("CameraAgent_G::Init");
   g_dummy_visible =
       reinterpret_cast<DummyGenVisibleFn>(runtime_of_pref(0x74a470));
+  g_command_state_get = runtime_of_pref(0x5f6d30);
   g_is_dead = reinterpret_cast<IsDeadFn>(
       g_api->resolve_va("ScriptManager_G::IsPlayerDead"));
   g_facing = reinterpret_cast<FacingFn>(
@@ -1631,6 +2069,7 @@ void register_handlers() {
   g_api->register_c("rtc_cap6380", &rtc_capture);
   g_api->register_c("rtc_capinside", &rtc_capture);
   g_api->register_c("rtc_start_latch", &rtc_start_latch);
+  g_api->register_c("rtc_camera_end_clear", &rtc_camera_end_clear);
   g_api->register_c("cam_clear_unsetup", &cam_clear_unsetup);
   g_api->register_c("dummygen_vis", &dummygen_vis);
   g_api->register_c("dummygen_cam0_node", &dummygen_cam0_node);
@@ -1642,7 +2081,16 @@ void register_handlers() {
   g_api->register_c("enemy_state_node", &enemy_state_node);
   g_api->register_c("charm_enter", &charm_enter);
   g_api->register_c("charm_exit", &charm_exit);
+  g_api->register_c("script_message_queue_guard", &script_message_queue_guard);
+
   g_api->register_c("minimap_other", &minimap_other);
+  g_api->register_c("minimap_mirror", &minimap_mirror);
+  g_api->register_c("minimap_owner_set_wrapper", &minimap_owner_set_wrapper);
+  g_api->register_c("minimap_owner_set_arg", &minimap_owner_set_arg);
+  g_api->register_c("minimap_active_volume", &minimap_active_volume);
+  g_api->register_c("minimap_vp_site1", &minimap_vp_site1);
+  g_api->register_c("minimap_vp_site2", &minimap_vp_site2);
+  g_api->register_c("minimap_branch_a_offset", &minimap_branch_a_offset);
 }
 
 } // namespace

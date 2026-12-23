@@ -60,10 +60,7 @@ local function get_nb_player()
 end
 -- Cached MP flag (refreshed in on_frame): coop callbacks gate on this
 -- so single-player takes the native path with no per-call engine query
-local mp_cached = false
-local function is_mp()
-	return mp_cached
-end
+local IS_MP = false
 local function get_handle_value(obj)
 	if obj == 0 || obj == nil then
 		return 0
@@ -334,30 +331,31 @@ end
 
 -- CameraStream_Z::vfunc_13: null follow-target deref; early return
 function M.camera()
-	local CAMERA_EARLY_RETURN = 0x4f6cbc
+	const CAMERA_EARLY_RETURN = 0x4f6cbc
 	return ok(
 		"camera",
 		mixin.inject(wmtk.fns.CameraStream_Z.vfunc_13, {
-			at = "addr", redirect = true,
-			addr = 0x0f1,
+			at = "inst",
+      target = "mov eax, [eax + 0x78]",
+      -- shift = "after",
 			expect = "mov eax, [eax + 0x78]; mov ecx, [eax + 0x30]; mov edx, [eax + 0x34]; mov eax, [eax + 0x38]",
 			locals = {
 				target = { reg = "eax", type = "ptr" },
-				x = { reg = "ecx", type = "ptr" },
-				y = { reg = "edx", type = "ptr" },
+				_x = { reg = "ecx", type = "ptr" },
+				_y = { reg = "edx", type = "ptr" },
 			},
 		}, function(ctx)
 			if ctx.target == 0 then
 				ctx:exit(CAMERA_EARLY_RETURN)
 				return
 			end
-			const node = read_ptr(ctx.target + 0x78)
-			const px = read_ptr(node + 0x30)
-			const py = read_ptr(node + 0x34)
-			const pz = read_ptr(node + 0x38)
-			ctx.x = px
-			ctx.y = py
-			ctx.target = pz
+			-- const node = read_ptr(ctx.target + 0x78)
+			-- const px = read_ptr(node + 0x30)
+			-- const py = read_ptr(node + 0x34)
+			-- const pz = read_ptr(node + 0x38)
+			-- ctx.x = px
+			-- ctx.y = py
+			-- ctx.target = pz
 		end)
 	)
 end
@@ -392,19 +390,111 @@ function M.dummygen()
 	return true
 end
 
--- Minimap/full-map own marker: native draws slot 0 only; C handler also
--- draws slots 1..nb-1 markers against the same map wrapper
+-- Minimap/full-map per-player rendering: native active MapVolume and
+-- stored markers are slot-0 only. C handlers set the wrapper owner slot
+-- (volume lookup), mirror slot-0 stored markers onto other wrappers and
+-- draw slots 1..nb-1 player markers; native slot-0 paths then PASS.
 function M.minimap()
+	if already("minimap") then
+		return true
+	end
 	local OWN_MARKER_DRAW = 0x739740 -- minimap own-player marker draw
-	return ok(
-		"minimap",
-		mixin.inject_c(OWN_MARKER_DRAW, {
-			at = "head",
-			expect = "sub esp, 0x58; push esi; push edi; mov edi, ecx",
-			ret = "void",
-			stack_bytes = 8,
-		}, "minimap_other")
-	)
+	local MARKER_LIST_DRAW = 0x739800 -- stored marker list draw
+	local MARKER_DRAW = 0x739530 -- single marker draw
+	local MAP_UPDATE = 0x739130 -- map background/volume update
+	local ACTIVE_VOLUME = 0x6cbb30 -- active MapVolume for player slot in ecx
+	const hooks = {
+		{
+			-- sub_630500 branch A: offset marker rect to owner viewport x
+			-- (must install before MARKER_DRAW head hook patches entry)
+			fn = MARKER_DRAW,
+			spec = {
+				at = "call",
+				target = 0x630500,
+				nth = 1,
+			},
+			handler = "minimap_branch_a_offset",
+		},
+		{
+			fn = OWN_MARKER_DRAW,
+			spec = {
+				at = "head",
+				expect = "sub esp, 0x58; push esi; push edi; mov edi, ecx",
+				ret = "void",
+				stack_bytes = 8,
+			},
+			handler = "minimap_other",
+		},
+		{
+			fn = MARKER_LIST_DRAW,
+			spec = {
+				at = "head",
+				expect = "push esi; mov esi, ecx; mov eax, [esi + 0x4]",
+				ret = "void",
+				stack_bytes = 8,
+			},
+			handler = "minimap_mirror",
+		},
+		{
+			fn = MARKER_DRAW,
+			spec = {
+				at = "head",
+				expect = "sub esp, 0x164; push esi; mov esi, ecx",
+				ret = "void",
+				stack_bytes = 12,
+			},
+			handler = "minimap_owner_set_arg",
+		},
+		{
+			-- sub_630500 viewport transform: select owner viewport for markers
+			fn = 0x630500,
+			spec = {
+				at = "addr",
+				redirect = true,
+				addr = 0x4e9,
+				expect = "mov edi, [0x92e73c]",
+			},
+			handler = "minimap_vp_site1",
+		},
+		{
+			fn = 0x630500,
+			spec = {
+				at = "addr",
+				redirect = true,
+				addr = 0x17f5,
+				expect = "mov esi, [0x92e73c]",
+			},
+			handler = "minimap_vp_site2",
+		},
+		{
+			fn = MAP_UPDATE,
+			spec = {
+				at = "head",
+				expect = "mov eax, [ecx]; mov edx, [eax]; sub esp, 0x14",
+				ret = "void",
+			},
+			handler = "minimap_owner_set_wrapper",
+		},
+		{
+			fn = ACTIVE_VOLUME,
+			spec = {
+				at = "head",
+				expect = "push esi; mov esi, [0x8d0d74]; shr esi, 0x0e",
+				ret = "ptr",
+			},
+			handler = "minimap_active_volume",
+		},
+	}
+	for _, hook in ipairs(hooks) do
+		const id = mixin.inject_c(hook.fn, hook.spec, hook.handler)
+		if id == nil || id < 0 then
+			warn("minimapfix: mixin install failed (%s)", hook.handler)
+			return false
+		end
+	end
+	mark("minimap")
+	dbg("minimapfix: mixins applied")
+	return true
 end
 
 -- Gameclip camera-user iterator: null target entry gets a zeroed record
@@ -450,7 +540,7 @@ function M.mission()
 			ret = "void",
 			stack_bytes = 8,
 		}, function(ctx)
-			if !is_mp() then
+			if !IS_MP then
 				return
 			end
 			if ctx.this == 0 then
@@ -472,7 +562,7 @@ function M.copyblock()
 			stack_bytes = 4,
 			args = { dst = { t = "ptr", idx = 0 } },
 		}, function(ctx)
-			if !is_mp() then
+			if !IS_MP then
 				return
 			end
 			if ctx.this < 0x10000 || ctx.dst < 0x10000 then
@@ -550,7 +640,7 @@ function M.nrjhud()
 				total = { t = "u32", idx = 2 },
 			},
 		}, function(ctx)
-			if !is_mp() || busy then
+			if !IS_MP || busy then
 				return
 			end
 			const nb = math.min(4, get_nb_player())
@@ -587,7 +677,7 @@ function M.allbreak()
 			at = "addr", redirect = true,
 			expect = "call 0x701f10",
 		}, function(ctx)
-			if is_mp() then
+			if IS_MP then
 				ctx:exit(ALLBREAK_STUB_EXIT)
 				return
 			end
@@ -605,7 +695,6 @@ function M.p2panels()
 
 	local PAWN_INPUT_EAX = "mov eax, [eax + 0xf4]"
 	local PAWN_INPUT_ECX = "mov ecx, [esi + 0xf4]"
-	local CAM_ADD_CELL_EXPECT = "add eax, 0x114; mov eax, [eax + 4]"
 	local CAM_LOAD_CELL_EXPECT = "mov eax, [eax + 0x118]"
 	local WORLD_VP_HEAD = "mov eax, [0x92e740]; push ebx"
 	local SET_FIX_CAMERA_EXIT = 0x6d9b5c -- SetFixCamera early exit
@@ -623,7 +712,7 @@ function M.p2panels()
 		ret = "void",
 		args = { handle_ptr = { t = "ptr", idx = 0 } },
 	}, function(ctx)
-		if !is_mp() then
+		if !IS_MP then
 			return
 		end
 		const idx = pawn_idx(ctx.handle_ptr)
@@ -642,7 +731,7 @@ function M.p2panels()
 		expect = "push esi; mov esi, ecx; mov ecx, [0x92e74c]",
 		ret = "void",
 	}, function(ctx)
-		if is_mp() then
+		if IS_MP then
 			own_claim_template(ctx.this)
 		end
 	end)
@@ -831,7 +920,7 @@ function M.p2panels()
 				tpl = tpl_cell,
 			},
 		}, function(ctx)
-			if !is_mp() then
+			if !IS_MP then
 				ctx.idx = read_ptr(ctx.pawn + 0xf4) ?? 0
 				return
 			end
@@ -850,13 +939,13 @@ function M.p2panels()
 			ctx:exit(SET_FIX_CAMERA_EXIT)
 			return
 		end
-		const owner = is_mp() ? owner_of_template(ctx.tmpl) : 0
+		const owner = IS_MP ? owner_of_template(ctx.tmpl) : 0
 		ctx.holder = resolve_handle(cam_cell(ctx.holder, owner))
 	end)
 
 	-- (e) camera cell resolve helpers for restore/driver sites
 	local function resolve_cam_cell(ctx)
-		const owner = is_mp() ? owner_of_template(ctx.tmpl) : 0
+		const owner = IS_MP ? owner_of_template(ctx.tmpl) : 0
 		const cell = cam_cell(ctx.holder, owner)
 		ctx.holder = cell != nil ? (resolve_handle(cell) ?? 0) : 0
 	end
@@ -893,7 +982,7 @@ function M.p2panels()
 		stack_bytes = 4,
 		args = { _ = { t = "ptr", idx = 0 } },
 	}, function(ctx)
-		if !is_mp() then
+		if !IS_MP then
 			return
 		end
 		const cam = ctx.this
@@ -922,7 +1011,7 @@ function M.p2panels()
 		expect = "push 0; mov ecx, ebx; call 0x6d9090",
 		locals = { tmpl = { reg = "ebx", type = "ptr" } },
 	}, function(ctx)
-		wmtk.call(P2_CLEAR_INPUTS, { conv = "stdcall" }, is_mp() ? owner_of_template(ctx.tmpl) : 0)
+		wmtk.call(P2_CLEAR_INPUTS, { conv = "stdcall" }, IS_MP ? owner_of_template(ctx.tmpl) : 0)
 	end)
 
 	-- (c) clearend: refresh legacy global want/active after template exit
@@ -931,7 +1020,7 @@ function M.p2panels()
 		addr = 0x2c,
 		expect = "pop esi; pop ebx; ret 8",
 	}, function(_)
-		if is_mp() then
+		if IS_MP then
 			owner_refresh_global()
 		end
 	end)
@@ -943,6 +1032,16 @@ end
 
 -- Charm/music action in multiplayer: allow both players, latest press
 -- overrides HUD/owner without restarting music, keep music while any holds
+function M.messageguard()
+	local id = mixin.inject_c(0x4b3948, {
+		at = "addr", redirect = true,
+		addr = 0,
+		expect = "mov eax, [ecx + 0x1404]",
+		ret = "ptr",
+	}, "script_message_queue_guard")
+	return ok("messageguard", id)
+end
+
 function M.charm()
 	if already("charm") then
 		return true
@@ -1128,6 +1227,14 @@ function M.rtctransition()
 		args = { _ = { t = "ptr", idx = 0 } },
 	}, "rtc_start_latch")
 
+	-- EndRTC epilogue: clear activator fixed-camera latch after native
+	-- restore sites run; no per-frame camera reset/poll
+	mixin.inject_c(wmtk.fns.RtcScriptAgent_G.EndRTC, {
+		at = "return", addr = 0x74c,
+		expect = "pop edi; pop esi; pop ebp; pop ebx; add esp, 8; ret 8",
+		ret = "void",
+	}, "rtc_camera_end_clear")
+
 	-- EndRTC body: replicate GMP call with active slot, clear valid
 	mixin.inject(wmtk.fns.RtcScriptAgent_G.EndRTC, {
 		at = "addr", redirect = true,
@@ -1135,10 +1242,10 @@ function M.rtctransition()
 		expect = "mov ecx, [0x92e74c]; push 0; call 0x6b3740",
 		locals = { player_mid = { reg = "eax", type = "ptr" } },
 	}, function(ctx)
-		ctx.player_mid = get_main_player(is_mp() && rtc_valid() ? rtc_slot() : 0)
-		if is_mp() then
-			rset(RTC_VALID, 0)
-		end
+		ctx.player_mid = get_main_player(IS_MP && rtc_valid() ? rtc_slot() : 0)
+		-- Do not clear RTC_VALID here: native EndRTC still runs camera/player
+		-- restore sites after this call. Clearing here routed them to slot 0
+		-- and left P2 fixed-camera state latched after RTC.
 	end)
 
 	-- GetFirstCreature tail-call binds: rewrite stack slot, jump to GMP
@@ -1198,53 +1305,54 @@ function M.rtctransition()
 		ctx.world = cell == 0 ? 0 : cell + slot * 4
 	end
 	const CAM_CELL_LOCALS = { world = { reg = "eax", type = "ptr" } }
+	const CAM_ADD_CELL_EXPECT = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70"
 
 	for _, site in ipairs({
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.UpdateCameraTransition,
 			addr = 0x1a,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.Start,
 			addr = 0xcf,
-			expect = "mov eax, [eax + 0x118]; mov ecx, [0x92e740]; push eax; call 0x586a70",
+      expect = "mov eax, [eax + 0x118]; mov ecx, [0x92e740]; push eax; call 0x586a70",
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.EndRTC,
 			addr = 0x271,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.EndRTC,
 			addr = 0x4e3,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		-- GlobalTrackMessage camera cases 0x7b..0x7f
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x6db,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x72d,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x7ce,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x840,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 		{
 			fn = wmtk.fns.RtcScriptAgent_G.GlobalTrackMessage,
 			addr = 0x8e8,
-			expect = "add eax, 0x114; mov eax, [eax + 4]; push eax; call 0x586a70",
+      expect = CAM_ADD_CELL_EXPECT,
 		},
 	}) do
 		mixin.inject(site.fn, {
@@ -1569,8 +1677,15 @@ end
 
 -- Release RTC latch once engine reports no playing RTC; keep RTC viewport
 -- index on activator while locked
-function M.on_frame(_)
-	mp_cached = get_nb_player() >= 2
+local time = 0
+function M.on_frame(dt)
+  time += dt
+  if time <= 0.2 then
+    return
+  end
+  time = 0
+
+	IS_MP = get_nb_player() >= 2
 	const st = M.rtc_state
 	if st == nil then
 		return
@@ -1612,6 +1727,7 @@ function M.on_init()
 		"allbreak",
 		"p2panels",
 		"charm",
+		"messageguard",
 		"enemytarget",
 		"rtctransition",
 	}) do
