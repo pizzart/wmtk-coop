@@ -86,7 +86,7 @@ jobs:
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: wmtk-coop
-        path: pkg/mods
+        path: pkg
         retention-days: 30
 
   release:
@@ -144,8 +144,8 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        if gh release view nightly >/dev/null 2>&1; then
-          gh release upload nightly wmtk-coop.zip --clobber
+        if gh release view nightly -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload nightly wmtk-coop.zip -R "$GITHUB_REPOSITORY" --clobber
         else
-          gh release create nightly wmtk-coop.zip --title nightly --prerelease --target "$GITHUB_SHA"
+          gh release create nightly wmtk-coop.zip -R "$GITHUB_REPOSITORY" --title nightly --prerelease --target "$GITHUB_SHA"
         fi
