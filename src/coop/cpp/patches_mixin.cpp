@@ -241,19 +241,19 @@ void *global_object(const char *name) {
   return reinterpret_cast<void *>(static_cast<uintptr_t>(obj));
 }
 
-// game_data/level singletons are process-stable; caching avoids a
+// g_scriptManager/gData singletons are process-stable; caching avoids a
 // resolve_va name search plus a safe-read syscall per enemy slot check
 void *game_data_ptr() {
   static void *p = nullptr;
   if (p == nullptr)
-    p = global_object("game_data");
+    p = global_object("g_scriptManager");
   return p;
 }
 
 void *level_ptr() {
   static void *p = nullptr;
   if (p == nullptr)
-    p = global_object("level");
+    p = global_object("gData");
   return p;
 }
 
@@ -878,7 +878,7 @@ int rtc_capture(WmtkHookCtx *ctx) {
     return WMTK_ACT_PASS;
   const uint32_t handle_ptr = wmtk_ctx_arg(ctx, 0);
   uint32_t handle = 0;
-  void *lvl = global_object("level");
+  void *lvl = global_object("gData");
   if (lvl == nullptr || g_resolve_handle == nullptr ||
       !read_u32(handle_ptr, handle) || handle == 0)
     return WMTK_ACT_PASS;
@@ -888,6 +888,7 @@ int rtc_capture(WmtkHookCtx *ctx) {
   if (pawn == 0 || !read_u32(pawn + 0x5c, flags) || (flags & 8) == 0 ||
       !read_u32(pawn + 0x128, idx) || idx > 3)
     return WMTK_ACT_PASS;
+  g_api->log_msg(3, "volume rtc entered");
   blk[kRtcPendIdx] = static_cast<uint8_t>(idx);
   blk[kRtcPendValid] = 1;
   return WMTK_ACT_PASS;
@@ -934,7 +935,7 @@ int rtc_start_latch(WmtkHookCtx *ctx) {
   // stash RtcScripted_G pointer (agent+0x68 handle) for Lua on_frame
   uint32_t handle = 0;
   uint32_t scripted = 0;
-  void *lvl = global_object("level");
+  void *lvl = global_object("gData");
   if (lvl != nullptr && g_resolve_handle != nullptr && ctx->ecx != 0 &&
       read_u32(ctx->ecx + 0x68, handle) && handle != 0)
     scripted = resolve_handle(lvl, &handle);
@@ -949,8 +950,8 @@ int rtc_start_latch(WmtkHookCtx *ctx) {
 // Clear activator camobj fixed state at template end via C handler (unload
 // timing makes a Lua callback race teardown order)
 uint32_t camobj_of(uint32_t idx) {
-  void *gd = global_object("game_data");
-  void *lvl = global_object("level");
+  void *gd = global_object("g_scriptManager");
+  void *lvl = global_object("gData");
   if (gd == nullptr || lvl == nullptr || g_resolve_handle == nullptr ||
       g_gmp == nullptr)
     return 0;
@@ -1496,7 +1497,7 @@ int dummygen_vis(WmtkHookCtx *ctx) {
     return WMTK_ACT_PASS;
   if (!cache.world_tried) {
     cache.world_tried = true;
-    cache.lvl = global_object("level");
+    cache.lvl = global_object("gData");
     if (cache.lvl == nullptr)
       return WMTK_ACT_PASS;
     const uint32_t world = resolve_handle(cache.lvl, as_handle_ptr(dg + 0x28));
@@ -1565,6 +1566,39 @@ int dummygen_vis(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// MissionSuccess sets ChangeState(5) before this launch-context check.
+// If a panel-owned minigame is nested under another player's mission,
+// P1's manager context fails the parent check and returns at 0x6d7824,
+// leaving win animation active without MissionTemplate_G::vfunc_14.
+constexpr uintptr_t kMissionSuccessFinish = 0x6d78cb;
+constexpr uintptr_t kMissionSuccessReturn = 0x6d7824;
+constexpr uintptr_t kMissionSuccessContinue = 0x6d7886;
+
+int minigame_success_gate(WmtkHookCtx *ctx) {
+  if (mp_count() >= 2) {
+    uint8_t *own = owner_block();
+    uint8_t *entry = owner_entry_by_tpl(own, ctx->ebp);
+    if (entry != nullptr && entry[kOwnerActive] != 0) {
+      ctx->action = WMTK_ACT_JUMP;
+      ctx->jump_target =
+          static_cast<uint32_t>(runtime_of_pref(kMissionSuccessFinish));
+      return WMTK_ACT_PASS;
+    }
+  }
+  uint32_t mission_type = 0;
+  if (!read_u32(static_cast<uintptr_t>(ctx->esi) + 0x40, mission_type) ||
+      mission_type != 0x29) {
+    ctx->action = WMTK_ACT_JUMP;
+    ctx->jump_target =
+        static_cast<uint32_t>(runtime_of_pref(kMissionSuccessReturn));
+    return WMTK_ACT_PASS;
+  }
+  ctx->action = WMTK_ACT_JUMP;
+  ctx->jump_target =
+      static_cast<uint32_t>(runtime_of_pref(kMissionSuccessContinue));
+  return WMTK_ACT_PASS;
+}
+
 int cam_clear_unsetup(WmtkHookCtx *ctx) {
   if (mp_count() < 2)
     return WMTK_ACT_PASS;
@@ -1628,8 +1662,8 @@ CharmState *charm_prepare(uint32_t agent) {
   auto *st = charm_block();
   if (st == nullptr || g_nb == nullptr || g_resolve_handle == nullptr)
     return nullptr;
-  void *gd = global_object("game_data");
-  void *hm = global_object("level");
+  void *gd = global_object("g_scriptManager");
+  void *hm = global_object("gData");
   if (gd == nullptr || hm == nullptr)
     return nullptr;
   uint32_t wh = 0;
@@ -1676,8 +1710,8 @@ uint32_t charm_music_get(uint32_t mgr) {
 uint32_t charm_dialog12(int slot) {
   if (slot < 0 || slot > 3 || g_gmp == nullptr || g_resolve_handle == nullptr)
     return 0;
-  void *gd = global_object("game_data");
-  void *hm = global_object("level");
+  void *gd = global_object("g_scriptManager");
+  void *hm = global_object("gData");
   if (gd == nullptr || hm == nullptr)
     return 0;
   const uint32_t mid = g_gmp(gd, slot);
@@ -1783,19 +1817,46 @@ int magnet_reset(WmtkHookCtx *ctx) {
   return WMTK_ACT_PASS;
 }
 
+// --- panel color animation keep
+// ObjectsGameClip_Z::UpdateObjectActivity culls AnimatedAgent PlayAnim
+// objects per split-screen viewport and turns the PlayAnim off when the
+// object is not visible/sized in any viewport (e.g. CheckerLamp in a half
+// viewport). CheckerLamp then never receives its transition-end message,
+// keeps its busy byte set, and the panel win timer stalls. Keep
+// IT_CheckbColorAgent animations running in MP.
+int panel_color_anim_keep(WmtkHookCtx *ctx) {
+  if (mp_count() < 2)
+    return WMTK_ACT_PASS;
+  const uint32_t agent = ctx->ecx;
+  // IT_CheckbColorAgent_G vtable (RTTI 0x8c31b4)
+  const uintptr_t checkb_vt = runtime_of_pref(0x7bff3c);
+  uint32_t vt = 0;
+  if (agent < 0x10000 || !read_u32(static_cast<uintptr_t>(agent), vt) ||
+      vt != checkb_vt)
+    return WMTK_ACT_PASS;
+  // AnimatedAgent_Z::vfunc_15 activates PlayAnim around +0x64
+  typedef void(WMTK_COOP_THISCALL * AnimActivateFn)(void *);
+  const uintptr_t activate_addr = runtime_of_pref(0x42f090);
+  if (activate_addr != 0)
+    reinterpret_cast<AnimActivateFn>(activate_addr)(
+        reinterpret_cast<void *>(static_cast<uintptr_t>(agent)));
+  ctx->ret_lo = 0;
+  ctx->action = WMTK_ACT_EXIT;
+  return WMTK_ACT_PASS;
+}
+
 int script_message_queue_guard(WmtkHookCtx *ctx) {
   // ABC_ScriptManager::GetNewMessage at 0x4B3948:
   // native pops head[+0x1404], and assumes the stale count[+0x1410]
   // entry has a non-null message. If a linked-list entry remains with
   // head null, normalize count to 0 and return through function tail.
   uint32_t entry = ctx->ecx;
-  if (entry == 0)
-    return WMTK_ACT_PASS;
   uint32_t head = 0;
   uint32_t count = 0;
-  const bool has_head = read_u32(static_cast<uintptr_t>(entry) + 0x1404, head);
+  const bool has_head =
+      entry != 0 && read_u32(static_cast<uintptr_t>(entry) + 0x1404, head);
   const bool has_count =
-      read_u32(static_cast<uintptr_t>(entry) + 0x1410, count);
+      entry != 0 && read_u32(static_cast<uintptr_t>(entry) + 0x1410, count);
   // Count/head consistency is stronger than head-only: stale count without
   // a live head, or impossible count, must never fall into GetNewMessage
   // pop path. Cap matches queue telemetry (normally small, not 65k+).
@@ -1803,11 +1864,19 @@ int script_message_queue_guard(WmtkHookCtx *ctx) {
     ctx->eax = head;
     return WMTK_ACT_PASS;
   }
-  write_u32(static_cast<uintptr_t>(entry) + 0x1404, 0);
-  write_u32(static_cast<uintptr_t>(entry) + 0x1410, 0);
+  if (entry != 0) {
+    write_u32(static_cast<uintptr_t>(entry) + 0x1404, 0);
+    write_u32(static_cast<uintptr_t>(entry) + 0x1410, 0);
+  }
+  static thread_local int repaired = 0;
+  if (repaired++ < 8)
+    log_warn("[zzmsg] repaired queue entry=0x%X head=0x%X count=%u read=%d/%d",
+             entry, head, count, has_head ? 1 : 0, has_count ? 1 : 0);
+  // Continue the list-iterator epilogue with EAX=0. Jumping to 0x4b397c
+  // skips its ECX/EDX setup and writes through stale registers.
   ctx->eax = 0;
   ctx->action = WMTK_ACT_JUMP;
-  ctx->jump_target = runtime_of_pref(0x4b397c);
+  ctx->jump_target = runtime_of_pref(0x4b3969);
   return WMTK_ACT_PASS;
 }
 
@@ -2064,6 +2133,7 @@ void register_handlers() {
   g_leveltrans_ret = runtime_of_pref(0x6c51c1);
   g_api->register_c("gmp_bind", &gmp_bind);
   g_api->register_c("p2_tpl_capture", &p2_tpl_capture);
+  g_api->register_c("minigame_success_gate", &minigame_success_gate);
   g_api->register_c("rtc_cap36", &rtc_capture);
   g_api->register_c("rtc_cap38", &rtc_capture);
   g_api->register_c("rtc_cap6380", &rtc_capture);
@@ -2082,6 +2152,7 @@ void register_handlers() {
   g_api->register_c("charm_enter", &charm_enter);
   g_api->register_c("charm_exit", &charm_exit);
   g_api->register_c("script_message_queue_guard", &script_message_queue_guard);
+  g_api->register_c("panel_color_anim_keep", &panel_color_anim_keep);
 
   g_api->register_c("minimap_other", &minimap_other);
   g_api->register_c("minimap_mirror", &minimap_mirror);

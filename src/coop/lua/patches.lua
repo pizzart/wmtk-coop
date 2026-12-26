@@ -306,27 +306,30 @@ end
 -- SoundManager_Z::vfunc_6: null voice object deref; jump to not-found path
 function M.sound()
 	local SOUND_NOT_FOUND = 0x479a03 -- vfunc_6 not-found branch
-	return ok(
-		"sound",
-		mixin.inject(wmtk.fns.SoundManager_Z.vfunc_6, {
-			at = "addr", redirect = true,
-			addr = 0x135,
-			expect = "mov ecx, [esp + 0xc]; mov edx, [esi + 0x130]",
-			locals = {
-				sound_mgr = { reg = "esi", type = "ptr" },
-				lookup_arg = { reg = "ecx", type = "ptr" },
-				voices = { reg = "edx", type = "ptr" },
-				voice = { stack = "esp+0xC", type = "ptr" },
-			},
-		}, function(ctx)
-			if ctx.sound_mgr == 0 then
-				ctx:exit(SOUND_NOT_FOUND)
-				return
-			end
-			ctx.lookup_arg = ctx.voice
-			ctx.voices = read_ptr(ctx.sound_mgr + 0x130)
-		end)
-	)
+	const id = mixin.inject(wmtk.fns.SoundManager_Z.vfunc_6, {
+		at = "addr", redirect = true,
+		addr = 0x135,
+		expect = "mov ecx, [esp + 0xc]; mov edx, [esi + 0x130]",
+		locals = {
+			sound_mgr = { reg = "esi", type = "ptr" },
+			lookup_arg = { reg = "ecx", type = "ptr" },
+			voices = { reg = "edx", type = "ptr" },
+			voice = { stack = "esp+0xC", type = "ptr" },
+		},
+	}, function(ctx)
+		ctx.lookup_arg = ctx.voice
+		ctx.voices = read_ptr(ctx.sound_mgr + 0x130)
+	end)
+	if !ok("sound", id) then
+		return false
+	end
+	return ok("sound-guard", mixin.guard(wmtk.fns.SoundManager_Z.vfunc_6, {
+		at = "addr", redirect = true,
+		addr = 0x135,
+		expect = "mov ecx, [esp + 0xc]; mov edx, [esi + 0x130]",
+		locals = { sound_mgr = { reg = "esi", type = "ptr" } },
+	},
+	{ sound_mgr = { cmp = mixin.cmp.gt, value = 0, addr = SOUND_NOT_FOUND } }))
 end
 
 -- CameraStream_Z::vfunc_13: null follow-target deref; early return
@@ -334,29 +337,17 @@ function M.camera()
 	const CAMERA_EARLY_RETURN = 0x4f6cbc
 	return ok(
 		"camera",
-		mixin.inject(wmtk.fns.CameraStream_Z.vfunc_13, {
+		mixin.guard(wmtk.fns.CameraStream_Z.vfunc_13, {
 			at = "inst",
-      target = "mov eax, [eax + 0x78]",
-      -- shift = "after",
+			target = "mov eax, [eax + 0x78]",
 			expect = "mov eax, [eax + 0x78]; mov ecx, [eax + 0x30]; mov edx, [eax + 0x34]; mov eax, [eax + 0x38]",
 			locals = {
 				target = { reg = "eax", type = "ptr" },
 				_x = { reg = "ecx", type = "ptr" },
 				_y = { reg = "edx", type = "ptr" },
 			},
-		}, function(ctx)
-			if ctx.target == 0 then
-				ctx:exit(CAMERA_EARLY_RETURN)
-				return
-			end
-			-- const node = read_ptr(ctx.target + 0x78)
-			-- const px = read_ptr(node + 0x30)
-			-- const py = read_ptr(node + 0x34)
-			-- const pz = read_ptr(node + 0x38)
-			-- ctx.x = px
-			-- ctx.y = py
-			-- ctx.target = pz
-		end)
+		},
+		{ target = { cmp = mixin.cmp.gt, value = 0, addr = CAMERA_EARLY_RETURN } })
 	)
 end
 
@@ -411,7 +402,7 @@ function M.minimap()
 			spec = {
 				at = "call",
 				target = 0x630500,
-				nth = 1,
+				nth = 0,
 			},
 			handler = "minimap_branch_a_offset",
 		},
@@ -502,23 +493,22 @@ function M.gameclip()
 	local GAMECLIP_ITER = 0x4f32b0 -- ObjectsGameClip camera-user iterator
 	local GAMECLIP_LOOP = 0x4f3388 -- loop condition
 	local zeros = mixin.alloc(64)
+	-- Guard eq 0: callback (zero-record path) runs only on null user;
+	-- valid path skips fn and cave replays stolen target read natively
 	return ok(
 		"gameclip",
-		mixin.inject(GAMECLIP_ITER, {
-			at = "addr", redirect = true,
+		mixin.guard(GAMECLIP_ITER, {
+			at = "addr",
 			addr = 0x7d,
 			expect = "mov eax, [esi + 0x130]",
 			locals = {
 				camera_user = { reg = "esi", type = "ptr" },
-				target = { reg = "eax", type = "ptr" },
 				index = { reg = "ebx", type = "i32" },
 				record = { reg = "edx", type = "ptr" },
 			},
-		}, function(ctx)
-			if ctx.camera_user != 0 then
-				ctx.target = read_ptr(ctx.camera_user + 0x130)
-				return
-			end
+		},
+		{ camera_user = { cmp = mixin.cmp.eq, value = 0 } },
+		function(ctx)
 			const record = ctx.record
 			wmtk.mem.write_ptr(record - 4, zeros)
 			wmtk.mem.write_ptr(record, zeros)
@@ -534,19 +524,13 @@ end
 function M.mission()
 	return ok(
 		"mission",
-		mixin.inject(wmtk.fns.Dialog_LaserGauge.SetValue, {
+		mixin.guard(wmtk.fns.Dialog_LaserGauge.SetValue, {
 			at = "head",
 			expect = "push esi; mov esi, ecx; mov ecx, [esi + 0xac]",
 			ret = "void",
 			stack_bytes = 8,
-		}, function(ctx)
-			if !IS_MP then
-				return
-			end
-			if ctx.this == 0 then
-				ctx:exit()
-			end
-		end)
+		},
+		{ this = { type = "ptr", cmp = mixin.cmp.gt, value = 0, exit = true } })
 	)
 end
 
@@ -555,20 +539,16 @@ function M.copyblock()
 	local COPY_BLOCK_HELPER = 0x704e30 -- shared 10-dword widget copy
 	return ok(
 		"copyblock",
-		mixin.inject(COPY_BLOCK_HELPER, {
+		mixin.guard(COPY_BLOCK_HELPER, {
 			at = "head",
 			expect = "mov eax, [esp + 4]; push esi; push edi; lea esi, [ecx + 4]",
 			ret = "void",
 			stack_bytes = 4,
-			args = { dst = { t = "ptr", idx = 0 } },
-		}, function(ctx)
-			if !IS_MP then
-				return
-			end
-			if ctx.this < 0x10000 || ctx.dst < 0x10000 then
-				ctx:exit()
-			end
-		end)
+		},
+		{
+			this = { type = "ptr", cmp = mixin.cmp.ge, value = 0x10000, exit = true },
+			dst = { type = "ptr", idx = 0, cmp = mixin.cmp.ge, value = 0x10000, exit = true },
+		})
 	)
 end
 
@@ -576,21 +556,24 @@ end
 function M.handle130()
 	local HANDLE_LOOKUP_FN = 0x6cbed0 -- resolve this+0x54 handle, return field
 	local HANDLE_NOT_FOUND = 0x6cbf02 -- not-found epilogue
-	return ok(
-		"handle130",
-		mixin.inject(HANDLE_LOOKUP_FN, {
-			at = "addr", redirect = true,
-			addr = 0xf,
-			expect = "mov eax, [eax + 0x130]",
-			locals = { obj = { reg = "eax", type = "ptr" } },
-		}, function(ctx)
-			if ctx.obj == 0 then
-				ctx:exit(HANDLE_NOT_FOUND)
-				return
-			end
-			ctx.obj = read_ptr(ctx.obj + 0x130)
-		end)
-	)
+	const id = mixin.inject(HANDLE_LOOKUP_FN, {
+		at = "addr", redirect = true,
+		addr = 0xf,
+		expect = "mov eax, [eax + 0x130]",
+		locals = { obj = { reg = "eax", type = "ptr" } },
+	}, function(ctx)
+		ctx.obj = read_ptr(ctx.obj + 0x130)
+	end)
+	if !ok("handle130", id) then
+		return false
+	end
+	return ok("handle130-guard", mixin.guard(HANDLE_LOOKUP_FN, {
+		at = "addr", redirect = true,
+		addr = 0xf,
+		expect = "mov eax, [eax + 0x130]",
+		locals = { obj = { reg = "eax", type = "ptr" } },
+	},
+	{ obj = { cmp = mixin.cmp.gt, value = 0, addr = HANDLE_NOT_FOUND } }))
 end
 
 -- FPV entry gates: GetNbPlayer()==1 check before dyn state 0xc
@@ -635,9 +618,9 @@ function M.nrjhud()
 			at = "head",
 			ret = "void",
 			args = {
-				_ = { t = "i32", idx = 0 },
-				step = { t = "i32", idx = 1 },
-				total = { t = "u32", idx = 2 },
+				_ = { type = "i32", idx = 0 },
+				step = { type = "i32", idx = 1 },
+				total = { type = "u32", idx = 2 },
 			},
 		}, function(ctx)
 			if !IS_MP || busy then
@@ -655,7 +638,7 @@ function M.nrjhud()
 			if !mine then
 				return
 			end
-			const shared = wmtk.call(wmtk.fns.ScriptManager_G.GetNRJChargeCount, nil, 0)
+			const shared = wmtk.call(wmtk.fns.ScriptManager_G.GetNRJChargeCount, { conv = "thiscall" }, 0)
 			busy = true
 			for i = 0, nb - 1 do
 				const d = dialogs[i]
@@ -681,7 +664,7 @@ function M.allbreak()
 				ctx:exit(ALLBREAK_STUB_EXIT)
 				return
 			end
-			wmtk.call_thiscall(wmtk.fns.Mission_AllBreak.ResetBrokenCrates, nil, ctx.this)
+			wmtk.call_thiscall(wmtk.fns.Mission_AllBreak.ResetBrokenCrates, { this = ctx.this })
 		end)
 	)
 end
@@ -710,7 +693,7 @@ function M.p2panels()
 		at = "head",
 		expect = "push esi; push edi; mov edi, [esp + 0xc]",
 		ret = "void",
-		args = { handle_ptr = { t = "ptr", idx = 0 } },
+		args = { handle_ptr = { type = "ptr", idx = 0 } },
 	}, function(ctx)
 		if !IS_MP then
 			return
@@ -736,109 +719,120 @@ function M.p2panels()
 		end
 	end)
 
+	-- Keep owner-attributed minigame wins from returning after win animation
+	local success_gate = mixin.inject_c(wmtk.fns.MissionTemplate_G.MissionSuccess, {
+		at = "addr", redirect = true,
+		addr = 0x250,
+		expect = "cmp [esi + 0x40], 0x29; jnz 0x6d7824",
+	}, "minigame_success_gate")
+	if success_gate == nil || success_gate < 0 then
+		warn("p2panels: minigame success gate install failed")
+		return false
+	end
+
 	-- (b) GetMainPlayer binds redirected at call sites (C++ handler keys
 	-- on cont = call+5). Entries are { host VA, nth GetMainPlayer direct
 	-- call in host } per bind site (RA in comment); "anchored" rows use
-	-- the call insn itself as host (nth=1) where the containing-function
+	-- the call insn itself as host (nth=0) where the containing-function
 	-- CFG scan cannot reach the site (kuna gap/switch path). Generated by
 	-- .decomp/scripts/gen_gmp_bind_sites.py from the C++ RA lists
 	local GMP_BIND_SITES = {
 	-- want
-	{ 0x6d6a70, 1 }, -- ra 0x6d6aa1 MissionTemplate_G::SetUpMission
-	{ 0x6d9a11, 1 }, -- ra 0x6d9a16 anchored at site
-	{ 0x6d9a86, 1 }, -- ra 0x6d9a8b anchored at site
-	{ 0x6dd0c0, 1 }, -- ra 0x6dd0e3 Mission_Global::vfunc_2
-	{ 0x6e3610, 1 }, -- ra 0x6e3628 Mission_Frog::vfunc_32
-	{ 0x6e38cb, 1 }, -- ra 0x6e38d0 anchored at site
-	{ 0x6e3a60, 1 }, -- ra 0x6e3a65 anchored at site
-	{ 0x6e7dab, 1 }, -- ra 0x6e7db0 anchored at site
-	{ 0x6eb470, 1 }, -- ra 0x6eb4e1 Mission_Machine_G::SetUpMission
-	{ 0x6ebf5d, 1 }, -- ra 0x6ebf62 anchored at site
-	{ 0x6ec01c, 1 }, -- ra 0x6ec021 anchored at site
-	{ 0x6ec8a0, 1 }, -- ra 0x6ec8c1 Mission_Checkerboard::RoundLost
-	{ 0x6ed330, 1 }, -- ra 0x6ed347 Mission_Example::GenerateRandomCode
-	{ 0x6ed991, 1 }, -- ra 0x6ed996 anchored at site
-	{ 0x6f08b0, 1 }, -- ra 0x6f08c7 Mission_Simon::AfterPreparing
-	{ 0x6f19f0, 1 }, -- ra 0x6f1a07 Mission_SquareShooting::AfterPreparing
-	{ 0x6f1a79, 1 }, -- ra 0x6f1a7e anchored at site
-	{ 0x6fee00, 1 }, -- ra 0x6fee23 Mission_Switch::UpdateRunning
-	{ 0x700350, 1 }, -- ra 0x7003a4 Mission_Buyable::EndGameActivation
-	{ 0x700b40, 1 }, -- ra 0x700c07 Mission_Buyable::UpdateWaiting
+	{ 0x6d6a70, 0 }, -- ra 0x6d6aa1 MissionTemplate_G::SetUpMission
+	{ 0x6d9a11, 0 }, -- ra 0x6d9a16 anchored at site
+	{ 0x6d9a86, 0 }, -- ra 0x6d9a8b anchored at site
+	{ 0x6dd0c0, 0 }, -- ra 0x6dd0e3 Mission_Global::vfunc_2
+	{ 0x6e3610, 0 }, -- ra 0x6e3628 Mission_Frog::vfunc_32
+	{ 0x6e38cb, 0 }, -- ra 0x6e38d0 anchored at site
+	{ 0x6e3a60, 0 }, -- ra 0x6e3a65 anchored at site
+	{ 0x6e7dab, 0 }, -- ra 0x6e7db0 anchored at site
+	{ 0x6eb470, 0 }, -- ra 0x6eb4e1 Mission_Machine_G::SetUpMission
+	{ 0x6ebf5d, 0 }, -- ra 0x6ebf62 anchored at site
+	{ 0x6ec01c, 0 }, -- ra 0x6ec021 anchored at site
+	{ 0x6ec8a0, 0 }, -- ra 0x6ec8c1 Mission_Checkerboard::RoundLost
+	{ 0x6ed330, 0 }, -- ra 0x6ed347 Mission_Example::GenerateRandomCode
+	{ 0x6ed991, 0 }, -- ra 0x6ed996 anchored at site
+	{ 0x6f08b0, 0 }, -- ra 0x6f08c7 Mission_Simon::AfterPreparing
+	{ 0x6f19f0, 0 }, -- ra 0x6f1a07 Mission_SquareShooting::AfterPreparing
+	{ 0x6f1a79, 0 }, -- ra 0x6f1a7e anchored at site
+	{ 0x6fee00, 0 }, -- ra 0x6fee23 Mission_Switch::UpdateRunning
+	{ 0x700350, 0 }, -- ra 0x7003a4 Mission_Buyable::EndGameActivation
+	{ 0x700b40, 0 }, -- ra 0x700c07 Mission_Buyable::UpdateWaiting
 	-- saved
-	{ 0x6e3aea, 1 }, -- ra 0x6e3aef anchored at site
-	{ 0x6e3b00, 1 }, -- ra 0x6e3b05 anchored at site
-	{ 0x6e3b3a, 1 }, -- ra 0x6e3b3f anchored at site
+	{ 0x6e3aea, 0 }, -- ra 0x6e3aef anchored at site
+	{ 0x6e3b00, 0 }, -- ra 0x6e3b05 anchored at site
+	{ 0x6e3b3a, 0 }, -- ra 0x6e3b3f anchored at site
 	-- rtc
-	{ 0x694c9d, 1 }, -- ra 0x694ca7 
-	{ 0x695ad1, 1 }, -- ra 0x695ad6 anchored at site
-	{ 0x696c85, 1 }, -- ra 0x696c8a anchored at site
-	{ 0x696e8c, 1 }, -- ra 0x696e91 anchored at site
-	{ 0x6999eb, 1 }, -- ra 0x6999f0 anchored at site
-	{ 0x699a27, 1 }, -- ra 0x699a2c anchored at site
-	{ 0x699b8c, 1 }, -- ra 0x699b91 anchored at site
-	{ 0x69b5e2, 1 }, -- ra 0x69b5e7 anchored at site
-	{ 0x69b644, 1 }, -- ra 0x69b649 anchored at site
-	{ 0x69b6a2, 1 }, -- ra 0x69b6a7 anchored at site
-	{ 0x69c97c, 1 }, -- ra 0x69c981 anchored at site
-	{ 0x69c99f, 1 }, -- ra 0x69c9a4 anchored at site
-	{ 0x69d460, 1 }, -- ra 0x69d4a2 RtcScripted_G::Update
-	{ 0x69ec81, 1 }, -- ra 0x69ec86 anchored at site
+	{ 0x694c9d, 0 }, -- ra 0x694ca7 
+	{ 0x695ad1, 0 }, -- ra 0x695ad6 anchored at site
+	{ 0x696c85, 0 }, -- ra 0x696c8a anchored at site
+	{ 0x696e8c, 0 }, -- ra 0x696e91 anchored at site
+	{ 0x6999eb, 0 }, -- ra 0x6999f0 anchored at site
+	{ 0x699a27, 0 }, -- ra 0x699a2c anchored at site
+	{ 0x699b8c, 0 }, -- ra 0x699b91 anchored at site
+	{ 0x69b5e2, 0 }, -- ra 0x69b5e7 anchored at site
+	{ 0x69b644, 0 }, -- ra 0x69b649 anchored at site
+	{ 0x69b6a2, 0 }, -- ra 0x69b6a7 anchored at site
+	{ 0x69c97c, 0 }, -- ra 0x69c981 anchored at site
+	{ 0x69c99f, 0 }, -- ra 0x69c9a4 anchored at site
+	{ 0x69d460, 0 }, -- ra 0x69d4a2 RtcScripted_G::Update
+	{ 0x69ec81, 0 }, -- ra 0x69ec86 anchored at site
 	-- enemy
-	{ 0x5f7708, 1 }, -- ra 0x5f770d anchored at site
-	{ 0x5f83d2, 1 }, -- ra 0x5f83d7 anchored at site
-	{ 0x5f8850, 1 }, -- ra 0x5f88ec COM_Class_SplineGoNear::Update
-	{ 0x5f8a80, 1 }, -- ra 0x5f8b1c COM_Class_SplineGoFar::Update
-	{ 0x5f9180, 1 }, -- ra 0x5f926a COM_Class_MaillageDummy::Update
-	{ 0x5f9380, 1 }, -- ra 0x5f93c2 COM_Class_MovedByPlayer::Update
-	{ 0x5f9530, 1 }, -- ra 0x5f955a COM_Class_FlyCharge::Update
-	{ 0x616330, 1 }, -- ra 0x616341 Enemies_G::AttackForbidden
-	{ 0x616526, 1 }, -- ra 0x61652b anchored at site
-	{ 0x61655c, 1 }, -- ra 0x616561 anchored at site
-	{ 0x616590, 1 }, -- ra 0x6165a2 Enemies_G::SetupAttackParams
-	{ 0x616660, 1 }, -- ra 0x616670 Enemies_G::TargetsCubes
-	{ 0x6166c2, 1 }, -- ra 0x6166c7 anchored at site
-	{ 0x617627, 1 }, -- ra 0x61762c anchored at site
-	{ 0x6180c7, 1 }, -- ra 0x6180cc anchored at site
-	{ 0x61830a, 1 }, -- ra 0x61830f anchored at site
-	{ 0x61900b, 1 }, -- ra 0x619010 anchored at site
-	{ 0x6191a1, 1 }, -- ra 0x6191a6 anchored at site
-	{ 0x619228, 1 }, -- ra 0x61922d anchored at site
-	{ 0x619550, 1 }, -- ra 0x619597 EnemiesStates::UpdateWaitMove
-	{ 0x619e80, 1 }, -- ra 0x61a079 EnemiesStates::FirstFrameInState
-	{ 0x61a940, 1 }, -- ra 0x61a953 EnemiesStates::CanDetectPlayer
-	{ 0x61aa90, 1 }, -- ra 0x61aaf0 EnemiesStates::SetPlayerDetected
-	{ 0x61abef, 1 }, -- ra 0x61abf4 anchored at site
-	{ 0x61addf, 1 }, -- ra 0x61ade4 anchored at site
-	{ 0x61af07, 1 }, -- ra 0x61af0c anchored at site
-	{ 0x61b5f5, 1 }, -- ra 0x61b5fa anchored at site
-	{ 0x61bab0, 1 }, -- ra 0x61bab5 anchored at site
-	{ 0x61bc7f, 1 }, -- ra 0x61bc84 anchored at site
-	{ 0x61c260, 1 }, -- ra 0x61c27b COM_Class_Gopher::DetectionTimer
-	{ 0x61c570, 1 }, -- ra 0x61c5c7 COM_Class_Gopher::Update
-	{ 0x61cc30, 1 }, -- ra 0x61cc73 COM_Class_Mo::Update
-	{ 0x61ce60, 1 }, -- ra 0x61ce7a COM_Class_MouseBot::DetectionTimer
-	{ 0x61cef0, 1 }, -- ra 0x61d0eb COM_Class_MouseBot::Update
-	{ 0x61d350, 1 }, -- ra 0x61d448 COM_Class_Satellite::Update
-	{ 0x61deb3, 1 }, -- ra 0x61deb8 anchored at site
-	{ 0x61e180, 1 }, -- ra 0x61e1bd COM_Class_Scope::Update
-	{ 0x61f00f, 1 }, -- ra 0x61f014 anchored at site
-	{ 0x61f820, 1 }, -- ra 0x61f863 COM_Class_Steward::Update
-	{ 0x6202d0, 1 }, -- ra 0x6202f3 COM_Class_DefibBot::Update
-	{ 0x620360, 1 }, -- ra 0x620390 COM_Class_LightBot::Update
-	{ 0x6205b0, 1 }, -- ra 0x6205f8 COM_Class_MassageBot::Update
-	{ 0x620a90, 1 }, -- ra 0x620a95 anchored at site
-	{ 0x620b7d, 1 }, -- ra 0x620b82 anchored at site
-	{ 0x620c30, 1 }, -- ra 0x620c35 anchored at site
-	{ 0x6211c4, 1 }, -- ra 0x6211c9 anchored at site
-	{ 0x621220, 1 }, -- ra 0x621269 COM_Class_UmbrellaBot::Update
-	{ 0x6213c0, 1 }, -- ra 0x6213ea COM_Class_VacuumBot::Update
-	{ 0x621c60, 1 }, -- ra 0x621d4c CS_Class_SPLINEAPPEAR::Update
-	{ 0x622480, 1 }, -- ra 0x6224cb CS_Class_TAKECUBEANDTHROW::Update
-	{ 0x622bf0, 1 }, -- ra 0x622c19 CS_Class_ELEC::Update
-	{ 0x622d20, 1 }, -- ra 0x622d38 CS_Class_ELEC::MessageEvent
-	{ 0x623c10, 1 }, -- ra 0x623c31 CS_Class_CREATECUBE::vfunc_11
+	{ 0x5f7708, 0 }, -- ra 0x5f770d anchored at site
+	{ 0x5f83d2, 0 }, -- ra 0x5f83d7 anchored at site
+	{ 0x5f8850, 0 }, -- ra 0x5f88ec COM_Class_SplineGoNear::Update
+	{ 0x5f8a80, 0 }, -- ra 0x5f8b1c COM_Class_SplineGoFar::Update
+	{ 0x5f9180, 0 }, -- ra 0x5f926a COM_Class_MaillageDummy::Update
+	{ 0x5f9380, 0 }, -- ra 0x5f93c2 COM_Class_MovedByPlayer::Update
+	{ 0x5f9530, 0 }, -- ra 0x5f955a COM_Class_FlyCharge::Update
+	{ 0x616330, 0 }, -- ra 0x616341 Enemies_G::AttackForbidden
+	{ 0x616526, 0 }, -- ra 0x61652b anchored at site
+	{ 0x61655c, 0 }, -- ra 0x616561 anchored at site
+	{ 0x616590, 0 }, -- ra 0x6165a2 Enemies_G::SetupAttackParams
+	{ 0x616660, 0 }, -- ra 0x616670 Enemies_G::TargetsCubes
+	{ 0x6166c2, 0 }, -- ra 0x6166c7 anchored at site
+	{ 0x617627, 0 }, -- ra 0x61762c anchored at site
+	{ 0x6180c7, 0 }, -- ra 0x6180cc anchored at site
+	{ 0x61830a, 0 }, -- ra 0x61830f anchored at site
+	{ 0x61900b, 0 }, -- ra 0x619010 anchored at site
+	{ 0x6191a1, 0 }, -- ra 0x6191a6 anchored at site
+	{ 0x619228, 0 }, -- ra 0x61922d anchored at site
+	{ 0x619550, 0 }, -- ra 0x619597 EnemiesStates::UpdateWaitMove
+	{ 0x619e80, 0 }, -- ra 0x61a079 EnemiesStates::FirstFrameInState
+	{ 0x61a940, 0 }, -- ra 0x61a953 EnemiesStates::CanDetectPlayer
+	{ 0x61aa90, 0 }, -- ra 0x61aaf0 EnemiesStates::SetPlayerDetected
+	{ 0x61abef, 0 }, -- ra 0x61abf4 anchored at site
+	{ 0x61addf, 0 }, -- ra 0x61ade4 anchored at site
+	{ 0x61af07, 0 }, -- ra 0x61af0c anchored at site
+	{ 0x61b5f5, 0 }, -- ra 0x61b5fa anchored at site
+	{ 0x61bab0, 0 }, -- ra 0x61bab5 anchored at site
+	{ 0x61bc7f, 0 }, -- ra 0x61bc84 anchored at site
+	{ 0x61c260, 0 }, -- ra 0x61c27b COM_Class_Gopher::DetectionTimer
+	{ 0x61c570, 0 }, -- ra 0x61c5c7 COM_Class_Gopher::Update
+	{ 0x61cc30, 0 }, -- ra 0x61cc73 COM_Class_Mo::Update
+	{ 0x61ce60, 0 }, -- ra 0x61ce7a COM_Class_MouseBot::DetectionTimer
+	{ 0x61cef0, 0 }, -- ra 0x61d0eb COM_Class_MouseBot::Update
+	{ 0x61d350, 0 }, -- ra 0x61d448 COM_Class_Satellite::Update
+	{ 0x61deb3, 0 }, -- ra 0x61deb8 anchored at site
+	{ 0x61e180, 0 }, -- ra 0x61e1bd COM_Class_Scope::Update
+	{ 0x61f00f, 0 }, -- ra 0x61f014 anchored at site
+	{ 0x61f820, 0 }, -- ra 0x61f863 COM_Class_Steward::Update
+	{ 0x6202d0, 0 }, -- ra 0x6202f3 COM_Class_DefibBot::Update
+	{ 0x620360, 0 }, -- ra 0x620390 COM_Class_LightBot::Update
+	{ 0x6205b0, 0 }, -- ra 0x6205f8 COM_Class_MassageBot::Update
+	{ 0x620a90, 0 }, -- ra 0x620a95 anchored at site
+	{ 0x620b7d, 0 }, -- ra 0x620b82 anchored at site
+	{ 0x620c30, 0 }, -- ra 0x620c35 anchored at site
+	{ 0x6211c4, 0 }, -- ra 0x6211c9 anchored at site
+	{ 0x621220, 0 }, -- ra 0x621269 COM_Class_UmbrellaBot::Update
+	{ 0x6213c0, 0 }, -- ra 0x6213ea COM_Class_VacuumBot::Update
+	{ 0x621c60, 0 }, -- ra 0x621d4c CS_Class_SPLINEAPPEAR::Update
+	{ 0x622480, 0 }, -- ra 0x6224cb CS_Class_TAKECUBEANDTHROW::Update
+	{ 0x622bf0, 0 }, -- ra 0x622c19 CS_Class_ELEC::Update
+	{ 0x622d20, 0 }, -- ra 0x622d38 CS_Class_ELEC::MessageEvent
+	{ 0x623c10, 0 }, -- ra 0x623c31 CS_Class_CREATECUBE::vfunc_11
 	-- leveltrans
-	{ 0x6c5100, 1 }, -- ra 0x6c51c1 ChangeLevelVolumeAgent_G::Entering
+	{ 0x6c5100, 0 }, -- ra 0x6c51c1 ChangeLevelVolumeAgent_G::Entering
 	}
 	for _, s in ipairs(GMP_BIND_SITES) do
 		const id = mixin.inject_c(s[1], {
@@ -935,13 +929,16 @@ function M.p2panels()
 		expect = "mov eax, [eax + 4]; push eax; call 0x586a70",
 		locals = CAM_CELL_HOOKS,
 	}, function(ctx)
-		if ctx.holder < 0x10000 then
-			ctx:exit(SET_FIX_CAMERA_EXIT)
-			return
-		end
 		const owner = IS_MP ? owner_of_template(ctx.tmpl) : 0
 		ctx.holder = resolve_handle(cam_cell(ctx.holder, owner))
 	end)
+	mixin.guard(wmtk.fns.MissionTemplate_G.SetFixCamera, {
+		at = "addr", redirect = true,
+		addr = 0x225,
+		expect = "mov eax, [eax + 4]; push eax; call 0x586a70",
+		locals = CAM_CELL_HOOKS,
+	},
+	{ holder = { cmp = mixin.cmp.ge, value = 0x10000, addr = SET_FIX_CAMERA_EXIT } })
 
 	-- (e) camera cell resolve helpers for restore/driver sites
 	local function resolve_cam_cell(ctx)
@@ -980,7 +977,7 @@ function M.p2panels()
 		expect = "mov eax, [esp + 4]; fld1",
 		ret = "void",
 		stack_bytes = 4,
-		args = { _ = { t = "ptr", idx = 0 } },
+		args = { _ = { type = "ptr", idx = 0 } },
 	}, function(ctx)
 		if !IS_MP then
 			return
@@ -995,13 +992,21 @@ function M.p2panels()
 		clear_camobj(cam)
 		ctx:exit()
 	end)
+	-- Null-camobj guard chained ahead of exitfix at same head site
+	mixin.guard(wmtk.fns.CameraMove_G.SnapCameraToSource, {
+		at = "head",
+		expect = "mov eax, [esp + 4]; fld1",
+		ret = "void",
+		stack_bytes = 4,
+	},
+	{ this = { type = "ptr", cmp = mixin.cmp.gt, value = 0, exit = true } })
 
 	-- (f) basev31fix: clear fixed-camera state on template end (C handler)
 	mixin.inject_c(wmtk.fns.MissionTemplate_G.UnSetUpMission, {
 		at = "head",
 		expect = "sub esp, 8; push ebx; xor ebx, ebx",
 		ret = "void",
-		args = { _ = { t = "u8", idx = 0 } },
+		args = { _ = { type = "u8", idx = 0 } },
 	}, "cam_clear_unsetup")
 
 	-- (c) pushwant: pass owner slot to input cleanup on minigame exit
@@ -1028,6 +1033,20 @@ function M.p2panels()
 	mark("p2panels")
 	dbg("p2panelsfix: mixins applied")
 	return true
+end
+
+-- Keep Checkerboard panel color-animation agents active in split-screen.
+-- ObjectsGameClip LOD turns off CheckerLamp's PlayAnim when no viewport
+-- shows it; its transition-end message is lost, leaving the busy byte set
+-- and stalling the panel win timer.
+function M.panelanim()
+	const id = mixin.inject_c(wmtk.fns.IT_BNL_G.vfunc_14, {
+		at = "head",
+		expect = "test [ecx + 0x3c], 0x20000",
+		ret = "void",
+		conv = "thiscall",
+	}, "panel_color_anim_keep")
+	return ok("panelanim", id)
 end
 
 -- Charm/music action in multiplayer: allow both players, latest press
@@ -1189,7 +1208,7 @@ function M.rtctransition()
 		return rtc_valid() && rget(RTC_LOCKED) != 0
 	end
 
-	const handle_arg = { t = "ptr", idx = 0 }
+	const handle_arg = { type = "ptr", idx = 0 }
 	local EVENEMENT_FIRE_CHOKE = 0x6c6380 -- EvenementVolAgent fire choke stub
 	local HANDLE_TMP = mixin.alloc(4) -- scratch handle storage for resolve_handle
 
@@ -1224,7 +1243,7 @@ function M.rtctransition()
 		at = "head",
 		expect = "mov eax, [esp + 4]; test eax, eax; push esi; push edi; mov esi, ecx",
 		ret = "void",
-		args = { _ = { t = "ptr", idx = 0 } },
+		args = { _ = { type = "ptr", idx = 0 } },
 	}, "rtc_start_latch")
 
 	-- EndRTC epilogue: clear activator fixed-camera latch after native
@@ -1397,7 +1416,7 @@ function M.rtctransition()
 		at = "head",
 		expect = WORLD_VP_HEAD,
 		ret = "void",
-		args = { viewport = { t = "i32", idx = 0 } },
+		args = { viewport = { type = "i32", idx = 0 } },
 	}, function(ctx)
 		if rtc_valid() then
 			ctx.viewport = rtc_slot()
@@ -1408,7 +1427,7 @@ function M.rtctransition()
 		expect = WORLD_VP_HEAD,
 		ret = "void",
 		stack_bytes = 4,
-		args = { viewport = { t = "i32", idx = 0 } },
+		args = { viewport = { type = "i32", idx = 0 } },
 	}, function(ctx)
 		if rtc_valid() then
 			ctx.viewport = rtc_slot()
@@ -1476,24 +1495,25 @@ function M.rtctransition()
 	end
 
 	-- GOTO handler: rewrite record+4 before resolving creature
-	mixin.inject(wmtk.fns.RtcScriptAgent_G.CmdGoto, {
+	mixin.guard(wmtk.fns.RtcScriptAgent_G.CmdGoto, {
 		at = "head",
 		expect = "cmp [esp + 4], 0; push esi; mov esi, edx",
 		ret = "void",
-		args = { skip = { t = "u8", idx = 0 } },
-	}, function(ctx)
-		if ctx.skip != 0 then
-			return
-		end
+		args = { skip = { type = "u8", idx = 0 } },
+	},
+	{ skip = { cmp = mixin.cmp.eq, value = 0 } },
+	function(ctx)
 		rewrite_record(ctx.this)
 	end)
 
 	local HANDLER_OPCODE_0F = 0x69dd60 -- RTC opcode 0xf handler
-	mixin.inject(HANDLER_OPCODE_0F, {
+	mixin.guard(HANDLER_OPCODE_0F, {
 		at = "head",
 		expect = "push ebp; push edi; mov edi, ecx; mov ecx, [0x92e740]",
 		ret = "void",
-	}, function(ctx)
+	},
+	{ this = { type = "ptr", cmp = mixin.cmp.gt, value = 0 } },
+	function(ctx)
 		rewrite_record(ctx.this)
 	end)
 
@@ -1540,20 +1560,19 @@ function M.rtctransition()
 
 	-- StartTrack: redirect node handle before track setup
 	local START_TRACK_FN = 0x69c810 -- RtcScripted_G::StartTrack
-	mixin.inject(START_TRACK_FN, {
+	mixin.guard(START_TRACK_FN, {
 		at = "head",
 		expect = "push ebx; push esi; push edi; lea eax, [esp + 0x10]; mov ebx, ecx",
 		ret = "void",
-		args = { node_handle = { t = "u32", idx = 0 } },
-	}, function(ctx)
+		args = { node_handle = { type = "u32", idx = 0 } },
+	},
+	{ node_handle = { cmp = mixin.cmp.ne, value = 0 } },
+	function(ctx)
 		if !rtc_locked() then
 			return
 		end
 		const idx = rtc_slot()
 		const node_handle = ctx.node_handle
-		if node_handle == 0 then
-			return
-		end
 		wmtk.mem.write_u32(HANDLE_TMP, node_handle)
 		const obj = resolve_handle(HANDLE_TMP)
 		if obj == 0 then
@@ -1726,6 +1745,7 @@ function M.on_init()
 		"nrjhud",
 		"allbreak",
 		"p2panels",
+		"panelanim",
 		"charm",
 		"messageguard",
 		"enemytarget",

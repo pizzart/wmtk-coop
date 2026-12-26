@@ -6,12 +6,9 @@ const log = wmtk.log.info
 const warn = wmtk.log.warn
 const ui = wmtk.ui
 
-const coop = {}
+const resolve_handle = |handle| -> wmtk.resolve_handle(handle)
 
-const S = {
-	char_ids = { 1, 2 },
-	player_count_setup = 2,
-}
+const coop = {}
 
 const PERSONAS = {
 	"P_WALLE",
@@ -23,6 +20,23 @@ const PERSONAS = {
 	"P_WA_EXT",
 	"P_WLIGHT",
 	"P_W_BLUE",
+}
+
+-- repeating names for lsp's sake
+const PERSONA_IDS = {
+  P_WALLE = 1,
+	P_WCLEAN = 2,
+	P_W_BUTT = 3,
+	P_EVE = 4,
+	P_EVEW = 5,
+	P_WOFI = 6,
+	P_WA_EXT = 7,
+	P_WLIGHT = 8,
+	P_W_BLUE = 9,
+}
+
+local S = {
+	char_ids = { PERSONA_IDS.P_WALLE, PERSONA_IDS.P_WCLEAN },
 }
 
 const current_world = wmtk.world.get_current
@@ -119,19 +133,22 @@ function coop.start()
 		const auto_chapter = wmtk.addr(wmtk.vars.g.g_autoChapterMode)
 		wmtk.mem.write_u8(auto_chapter, 1)
 
+    local char_count = #S.char_ids
 		exec(cmd)
-		wait_mp_loaded(S.player_count_setup)
+		wait_mp_loaded(char_count)
 		exec("SetSPLIT")
-		exec("SetSplitType "..tostring(S.player_count_setup))
+		exec("SetSplitType "..tostring(char_count))
 		const x, y, z = wmtk.get_position(0)
 		if x != nil then
-		for i = 0, S.player_count_setup - 1 do
+		for i = 0, char_count - 1 do
 				coop.teleport(x + 1, y, z, i, true)
 			end
 		end
-		const gd = wmtk.g.game_data()
+
+		const gd = wmtk.g.g_scriptManager()
 		const sp = wmtk.mem.read_bytes(gd + 0x4e0, 0x1c)
-		for slot = 0, S.player_count_setup - 1 do
+
+		for slot = 0, char_count - 1 do
 			wmtk.mem.write_bytes(gd + 0x4fc + slot * 0x1c, sp)
 		end
 	end)
@@ -153,7 +170,7 @@ end
 -- Saves/restores spawn unless set_spawn; returns queued count (-1 on fail).
 function coop.teleport(x, y, z, slot, set_spawn)
 	const s = slot ? tonumber(slot) : nil
-	return wmtk.teleport(tonumber(x), tonumber(y), tonumber(z), s, set_spawn ? true : false)
+	return wmtk.teleport(tonumber(x) ?? 0, tonumber(y) ?? 0, tonumber(z) ?? 0, s, set_spawn ?? false)
 end
 
 -- Teleport another player slot to p_to_get's position
@@ -167,39 +184,97 @@ end
 
 function coop.status()
 	const world = current_world() ?? "?"
-	return string.format("wmtk: players=%d world=%s", S.player_count_setup, world)
+	return string.format("wmtk: players=%d world=%s", wmtk.player_count(), world)
+end
+
+function coop.get_cameras(start, e)
+  local cam_moves = {}
+
+  const split = wmtk.g.split_mgr()
+  if !split or split == 0 then
+    return cam_moves
+  end
+  const world_handles = wmtk.mem.read_u32(split + 0x1c)
+  if !world_handles or world_handles == 0 then
+    return cam_moves
+  end
+  const game = resolve_handle(wmtk.mem.read_u32(world_handles))
+  if !game or game == 0 then
+    return cam_moves
+  end
+  const cams = wmtk.field_get(game, wmtk.structs.Game_Z.cameraAgentHandles) -- camera agent handles array
+  if !cams or cams == 0 then
+    return cam_moves
+  end
+  const real_p_count = wmtk.player_count()
+  for slot=start,e do
+    if slot < 0 or slot >= real_p_count then
+      continue
+    end
+    const cam_user = resolve_handle(wmtk.mem.read_u32(cams + slot * 4)) -- CameraAgent_Z
+    if !cam_user or cam_user == 0 then
+      continue
+    end
+    const vtable = wmtk.mem.read_u32(cam_user)
+    const getter = vtable and wmtk.mem.read_u32(vtable + 0x88)
+    const handle_cell = getter and wmtk.call_thiscall(getter, cam_user, -1)
+    const cam_move = handle_cell and resolve_handle(wmtk.mem.read_u32(handle_cell)) -- CameraMove_G
+    if cam_move and cam_move != 0 then
+      table.insert(cam_moves, cam_move)
+    end
+  end
+
+  return cam_moves
+end
+
+function coop.reset_cameras()
+  local cams = coop.get_cameras(0, wmtk.player_count())
+  for i=1, #cams do
+    wmtk.call(wmtk.fns.CameraMove_G.Reset, cams[i])
+  end
 end
 
 function coop.on_imgui()
-	if !wmtk.overlay_open() then
-		return
-	end
-
 	ui.begin("multiplayer mod")
-	const changed, players = ui.slider_int("Players", S.player_count_setup, 2, 4, nil, ui.slider_flags.always_clamp)
+  const old_char_count = #S.char_ids
+	const changed, players = ui.slider_int("Players", old_char_count, 2, 4, nil, ui.slider_flags.always_clamp)
+
 	if changed then
-		S.player_count_setup = players
-		for i = #S.char_ids, 1, -1 do
-			if i > S.player_count_setup then
-				S.char_ids[i] = nil
-			end
-		end
+		-- S.player_count_setup = players
+    if players > old_char_count then
+      for i = old_char_count + 1, players do
+        if S.char_ids[i] == nil then
+          S.char_ids[i] = PERSONA_IDS.P_W_BLUE
+        end
+      end
+    else
+      for i = old_char_count, 1, -1 do
+        if i > players then
+          S.char_ids[i] = nil
+        end
+      end
+    end
 	end
 	if wmtk.player_count() == 1 then
 		if ui.button("Enable") then
 			coop.start()
 		end
-	else
+	elseif wmtk.player_count() > 1 then
 		if ui.button("Disable") then
 			coop.stop()
 		end
-	end
+	end -- else there are no players
+  ui.same_line()
+  if ui.button("Reset Cameras") then
+    coop.reset_cameras()
+  end
 
 	local x_avail, _ = ui.get_content_region_avail()
-	for i = 1, S.player_count_setup do
+  local char_count = #S.char_ids
+		for i = 1, char_count do
 		local _, s = ui.calc_text_size(tostring(i))
-		ui.set_next_item_width(x_avail / S.player_count_setup - s * 2)
-		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i] ?? 1, PERSONAS)
+		ui.set_next_item_width(x_avail / char_count - s * 2)
+		S.char_ids[i] = ui.combo(string.format("%d", i), S.char_ids[i] ?? PERSONA_IDS.P_W_BLUE, PERSONAS)
 		ui.same_line()
 	end
 	ui.new_line()
@@ -210,7 +285,7 @@ function coop.on_imgui()
 			"engine_ready=%d tsc=0x%08X level=0x%08X",
 			wmtk.engine_ready() ? 1 : 0,
 			math.floor(wmtk.g.tsc_state() ?? 0),
-			math.floor(wmtk.g.level() ?? 0)
+			math.floor(wmtk.g.gData() ?? 0)
 		)
 	)
 	ui.end_()
